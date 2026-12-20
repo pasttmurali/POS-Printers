@@ -137,6 +137,13 @@ function upgrade(db) {
       ALTER TABLE invoice_items ADD COLUMN discount_pct REAL NOT NULL DEFAULT 0;
       PRAGMA user_version = 2;`);
   }
+  if (version < 3) {
+    // A returned item is a line with negative quantity and amount that points at the line it came from.
+    db.exec(`
+      ALTER TABLE invoice_items ADD COLUMN return_of INTEGER REFERENCES invoice_items(id);
+      ALTER TABLE invoice_items ADD COLUMN returned_at TEXT;
+      PRAGMA user_version = 3;`);
+  }
 }
 
 export function openDb(dir) {

@@ -22,6 +22,13 @@ function Stop-Pos {
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
   Start-Sleep -Seconds 1
 }
+# Windows or a virus scanner can hold files for a moment after the POS stops, so try for up to 30 seconds.
+function Invoke-Retry([scriptblock]$Action) {
+  for ($try = 1; ; $try++) {
+    try { & $Action; return } catch { if ($try -ge 30) { throw } }
+    Start-Sleep -Seconds 1
+  }
+}
 function Start-Pos([switch]$Open) {
   $a = "-NoProfile -ExecutionPolicy Bypass -File `"$app\start.ps1`" -Port $Port"
   if (-not $Open) { $a += ' -NoBrowser' }
@@ -48,23 +55,29 @@ try {
       exit 2
     }
     Stop-Pos
-    if (Test-Path (Join-Path $data 'pos.db')) {
-      $copy = Join-Path $data "before-update\$(Get-Date -Format 'yyyy-MM-dd-HHmmss')-v$current"
-      New-Item -ItemType Directory -Force $copy | Out-Null
-      Copy-Item (Join-Path $data 'pos.db*') $copy
+    try {
+      if (Test-Path (Join-Path $data 'pos.db')) {
+        $copy = Join-Path $data "before-update\$(Get-Date -Format 'yyyy-MM-dd-HHmmss')-v$current"
+        New-Item -ItemType Directory -Force $copy | Out-Null
+        Invoke-Retry { Copy-Item (Join-Path $data 'pos.db*') $copy }
+      }
+      Invoke-Retry { if (Test-Path $old) { Remove-Item $old -Recurse -Force } }
+      Invoke-Retry { Rename-Item $app 'app-old' }
+    } catch {
+      # Nothing was replaced yet: start the version that is here again, so the shop can keep working.
+      [void](Start-Pos)
+      throw "$($_.Exception.Message) The earlier version is still in use and your data is safe. Restart the computer and try again."
     }
-    if (Test-Path $old) { Remove-Item $old -Recurse -Force }
-    Rename-Item $app 'app-old'
   }
   try {
-    Rename-Item $new 'app'
+    Invoke-Retry { Rename-Item $new 'app' }
     if ((Start-Pos) -ne 0) { throw 'The new version did not start.' }
   } catch {
     if ($update) {
       # Go back to the version that worked.
       Stop-Pos
-      if (Test-Path $app) { Remove-Item $app -Recurse -Force }
-      Rename-Item $old 'app'
+      Invoke-Retry { if (Test-Path $app) { Remove-Item $app -Recurse -Force } }
+      Invoke-Retry { Rename-Item $old 'app' }
       [void](Start-Pos)
       throw "$($_.Exception.Message) The earlier version was put back and your data is safe."
     }

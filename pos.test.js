@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { createApp } from './server.js';
-import { tierPrice, lineAmount } from './public/pricing.js';
+import { tierPrice, lineAmount, code128 } from './public/pricing.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'pos-test-'));
 const seller = generateKeyPairSync('ed25519');
@@ -266,6 +266,61 @@ test('goods: import list', async () => {
   const all = (await call('boss', 'GET', '/products')).data;
   assert.equal(all.some((p) => p.name === 'Good'), false, 'a bad row imports nothing');
   assert.equal(all.find((p) => p.name === 'Blue pen').stock, 50);
+});
+
+test('return one item: refund, stock, discounts, damage, cancel', async () => {
+  const add = async (name, price, cost) => (await call('boss', 'POST', '/products', { name, category: 'Pens & Stationery', pricing: 'unit', price, cost, own_stock: true, stock: 10 })).data.id;
+  const ids = [await add('Return pen', 3333, 2000), await add('Return book', 10000, 7000)];
+  const now = async () => {
+    const all = (await call('boss', 'GET', '/products')).data;
+    const r = (await call('boss', 'GET', '/reports')).data;
+    return { stock: ids.map((id) => all.find((p) => p.id === id).stock), sales: r.sales.total, cash: r.received.cash, profit: r.goods.sales - r.goods.cost };
+  };
+  const start = await now();
+  const [pen, book] = ids.map((id, n) => ({ id, name: ['Return pen', 'Return book'][n], price: [3333, 10000][n] }));
+  // 3 pens at 10% off = 8999, 2 books = 20000, bill discount 10.00
+  const bill = (await call('cash', 'POST', '/invoices', { kind: 'sale', discount: 1000, items: [line(pen, 3, { discount_pct: 10 }), line(book, 2)], payment: { amount: 27999, method: 'cash' } })).data;
+  const send = (who, body) => call(who, 'POST', `/invoices/${bill.id}/return`, body);
+  const [a, b] = bill.items;
+  assert.equal((await send('cash', { items: [{ id: a.id, qty: 1 }], method: 'cash', restock: true })).status, 403);
+  for (const items of [[], [{ id: a.id, qty: 4 }], [{ id: a.id, qty: 0 }], [{ id: 1, qty: 1 }], [{ id: a.id, qty: 1 }, { id: a.id, qty: 1 }]]) {
+    assert.equal((await send('boss', { items, method: 'cash', restock: true })).status, 400, JSON.stringify(items));
+  }
+  assert.equal((await send('boss', { items: [{ id: a.id, qty: 1 }], restock: true })).status, 400, 'a refund needs a method');
+  let r = (await send('boss', { items: [{ id: a.id, qty: 1 }], method: 'cash', restock: true })).data;
+  assert.deepEqual([r.subtotal, r.discount, r.total, r.refund, r.paid, r.balance], [25999, 897, 25102, 2897, 25102, 0]);
+  assert.deepEqual((await now()).stock, [8, 8]);
+  assert.equal((await send('boss', { items: [{ id: a.id, qty: 3 }], method: 'cash' })).status, 400, 'not more than is left');
+  r = (await send('boss', { items: [{ id: b.id, qty: 1 }], method: 'cash', restock: false })).data;
+  assert.deepEqual((await now()).stock, [8, 8], 'damaged goods do not go back');
+  const mid = await now();
+  assert.equal(mid.sales - start.sales, r.total);
+  assert.equal(mid.cash - start.cash, r.total);
+  assert.equal(mid.profit - start.profit, (8999 - 3000 - 4000) + (10000 - 7000));
+  r = (await send('boss', { items: [{ id: a.id, qty: 2 }, { id: b.id, qty: 1 }], method: 'cash', restock: true })).data;
+  assert.deepEqual([r.subtotal, r.discount, r.total, r.paid], [0, 0, 0, 0]);
+  assert.deepEqual(await now(), { ...start, stock: [10, 9] });
+  assert.equal((await call('boss', 'POST', `/invoices/${bill.id}/void`, { reason: 'x' })).status, 200);
+  assert.deepEqual((await now()).stock, [10, 9], 'cancelling afterwards does not add stock twice');
+
+  // Money still owed goes down first.
+  const owed = (await call('cash', 'POST', '/invoices', { kind: 'sale', customer: { name: 'Owes' }, items: [line(book, 3)], payment: { amount: 15000, method: 'cash' } })).data;
+  const back = (qty) => call('boss', 'POST', `/invoices/${owed.id}/return`, { items: [{ id: owed.items[0].id, qty }], method: 'cash', restock: true });
+  r = (await back(1)).data;
+  assert.deepEqual([r.total, r.balance, r.refund], [20000, 5000, 0]);
+  r = (await back(1)).data;
+  assert.deepEqual([r.total, r.balance, r.refund], [10000, 0, 5000]);
+});
+
+test('barcodes for items without one', async () => {
+  const p = product('Spiral binding');
+  assert.equal((await call('cash', 'POST', `/products/${p.id}/barcode`, {})).status, 403);
+  const { code } = (await call('boss', 'POST', `/products/${p.id}/barcode`, {})).data;
+  assert.match(code, /^2\d{7}$/);
+  assert.equal((await call('boss', 'POST', `/products/${p.id}/barcode`, {})).data.code, code, 'asking again keeps it');
+  // "Wikipedia" is the published Code 128B example: checksum 88.
+  assert.equal(code128('Wikipedia').join('').slice(-13), '4212112331112');
+  for (const c of ['20000001', '4791234567890', 'AB-12']) assert.equal(code128(c).reduce((a, b) => a + b, 0) % 11, 2);
 });
 
 test('categories: add, rename, order, delete', async () => {

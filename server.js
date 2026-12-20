@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { homedir, release } from 'node:os';
 import { openDb, transaction, writeBackups, findGoogleDrive } from './db.js';
 import { readComputerId, readPublicKey, readLicense, licenseStatus } from './license.js';
-import { billableQty, lineAmount, lineDiscount, lineGross, phoneKey } from './public/pricing.js';
+import { billableQty, lineAmount, lineDiscount, lineGross, phoneKey, returnEffect } from './public/pricing.js';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const VERSION = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version;
@@ -158,7 +158,8 @@ export function createApp(dataDir, {
 
   const settings = () => Object.fromEntries(all("SELECT * FROM settings WHERE key NOT IN ('backup_folder', 'recovery_hash', 'license_key', 'trial_start')").map((r) => [r.key, r.value]));
   const PAID = '(SELECT COALESCE(SUM(amount),0) FROM payments p WHERE p.invoice_id = i.id)';
-  const INVOICE = `SELECT i.*, c.name AS customer_name, c.phone AS customer_phone, u.name AS user_name, ${PAID} AS paid
+  const INVOICE = `SELECT i.*, c.name AS customer_name, c.phone AS customer_phone, u.name AS user_name, ${PAID} AS paid,
+    EXISTS (SELECT 1 FROM invoice_items r WHERE r.invoice_id = i.id AND r.return_of IS NOT NULL) AS has_returns
     FROM invoices i LEFT JOIN customers c ON c.id = i.customer_id JOIN users u ON u.id = i.user_id`;
   const shape = (i) => ({
     ...i,
@@ -172,7 +173,7 @@ export function createApp(dataDir, {
       ...shape(row),
       // No cost_total: cashiers see bills, but not what the goods cost.
       items: all(`SELECT id, product_id, description, pricing, width, height, size_unit, qty, unit_price, min_charge, amount,
-        discount, discount_pct FROM invoice_items WHERE invoice_id = ? ORDER BY id`, id),
+        discount, discount_pct, return_of, returned_at FROM invoice_items WHERE invoice_id = ? ORDER BY id`, id),
       payments: all(`SELECT p.*, u.name AS user_name FROM payments p JOIN users u ON u.id = p.user_id
         WHERE invoice_id = ? ORDER BY p.id`, id),
     };
@@ -310,7 +311,7 @@ export function createApp(dataDir, {
   // Route key: "METHOD /path". Handlers return the JSON to send.
   const open = {
     'GET /state': ({ req }) => ({
-      needsSetup: !get('SELECT 1 FROM users LIMIT 1'), user: currentUser(req) || null, settings: settings(), version: VERSION, itemDiscount: true,
+      needsSetup: !get('SELECT 1 FROM users LIMIT 1'), user: currentUser(req) || null, settings: settings(), version: VERSION, itemDiscount: true, returns: true,
       license: currentUser(req) ? license() : null, support: SELLER.whatsapp,
     }),
     'POST /setup': ({ b, res }) => {
@@ -414,7 +415,7 @@ export function createApp(dataDir, {
         ORDER BY ${q.get('jobs') ? 'i.due_date IS NULL, i.due_date, i.id' : 'i.id DESC'} LIMIT 300`, ...args)
         .map((i) => ({
           ...shape(i),
-          summary: all('SELECT description, qty, width, height, size_unit FROM invoice_items WHERE invoice_id = ? ORDER BY id', i.id)
+          summary: all('SELECT description, qty, width, height, size_unit FROM invoice_items WHERE invoice_id = ? AND return_of IS NULL ORDER BY id', i.id)
             .map((x) => `${x.description}${x.size_unit ? ` ${x.width}×${x.height} ${x.size_unit}` : ''} × ${x.qty}`).join(', '),
         }));
     },
@@ -484,6 +485,46 @@ export function createApp(dataDir, {
         moveStock(m.material_id, -m.qty, 'Bill cancelled', id, user.id);
       }
       return invoice(id);
+    }),
+    // Takes some items back. Money still owed on the bill is reduced first; only the rest is paid back.
+    'POST /invoices/:id/return': ({ b, id, user }) => tx(() => {
+      const i = invoice(id);
+      if (i.kind !== 'sale' || i.voided) fail('Items on this bill cannot be returned');
+      if (!Array.isArray(b.items) || !b.items.length) fail('Enter how many are returned');
+      const picks = b.items.map((x) => ({ id: rowId(x?.id), qty: number(x?.qty, 'Quantity', { positive: true }) }));
+      if (new Set(picks.map((x) => x.id)).size !== picks.length) fail('An item is listed twice');
+      let r;
+      try { r = returnEffect(i, picks); } catch (e) { fail(e.message); }
+      if (r.refund) oneOf(b.method, METHODS, 'Payment method');
+      for (const { item, qty, all, amount, discount } of r.lines) {
+        const cost = get(`SELECT (SELECT cost_total FROM invoice_items WHERE id = ?1) AS whole,
+          (SELECT SUM(cost_total) FROM invoice_items WHERE id = ?1 OR return_of = ?1) AS left`, item.id);
+        run(`INSERT INTO invoice_items (invoice_id, product_id, description, pricing, width, height, size_unit, qty, unit_price,
+          min_charge, amount, cost_total, discount, return_of, returned_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        id, item.product_id, item.description, item.pricing, item.width, item.height, item.size_unit, -qty, item.unit_price,
+        item.min_charge, -amount, -(all ? cost.left : Math.round((cost.whole * qty) / item.qty)), -discount, item.id, now());
+        // Only goods that are counted themselves go back. Paper used for a printout does not.
+        const goods = item.product_id && get('SELECT id FROM materials WHERE product_id = ?', item.product_id);
+        if (goods) {
+          const pieces = billableQty({ ...item, qty });
+          moveStock(goods.id, pieces, 'Returned', id, user.id);
+          // Two moves, so cancelling the bill later does not count the damaged goods again.
+          if (!b.restock) moveStock(goods.id, -pieces, `Returned damaged: ${i.number}`, null, user.id);
+        }
+      }
+      run('UPDATE invoices SET subtotal = ?, discount = ?, total = ? WHERE id = ?', r.subtotal, r.discount, r.total, id);
+      if (r.refund) addPayment(id, -r.refund, b.method, user.id);
+      return { ...invoice(id), refund: r.refund };
+    }),
+    // Gives an item without a barcode one of the shop's own. Numbers starting with 2 are kept free for this worldwide.
+    'POST /products/:id/barcode': ({ id }) => tx(() => {
+      if (!get('SELECT 1 FROM products WHERE id = ? AND active = 1', id)) fail('Product not found', 404);
+      const has = get('SELECT code FROM barcodes WHERE product_id = ? ORDER BY rowid', id);
+      if (has) return has;
+      let n = 20000000 + id;
+      while (get('SELECT 1 FROM barcodes WHERE code = ?', String(n))) n += 100000;
+      run('INSERT INTO barcodes VALUES (?,?)', String(n), id);
+      return { code: String(n) };
     }),
     'POST /categories': ({ b }) => tx(() => {
       const id = rowId(b.id);
@@ -599,7 +640,7 @@ export function createApp(dataDir, {
           WHERE i.kind = 'sale' AND i.voided = 0`).n,
         // Only items with a cost price can show a profit.
         goods: get(`SELECT COALESCE(SUM(x.amount),0) AS sales, COALESCE(SUM(x.cost_total),0) AS cost FROM invoice_items x
-          JOIN invoices i ON i.id = x.invoice_id WHERE x.cost_total > 0 AND i.kind = 'sale' AND i.voided = 0
+          JOIN invoices i ON i.id = x.invoice_id WHERE x.cost_total != 0 AND i.kind = 'sale' AND i.voided = 0
           AND i.created_at BETWEEN ? AND ?`, ...r),
         days: all(`SELECT substr(created_at,1,10) AS day, COUNT(*) AS bills, SUM(total) AS total FROM invoices
           WHERE kind = 'sale' AND voided = 0 AND created_at BETWEEN ? AND ? GROUP BY day ORDER BY day DESC`, ...r),

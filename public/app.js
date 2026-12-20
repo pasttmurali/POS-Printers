@@ -1,4 +1,4 @@
-import { billableQty, tierPrice, lineAmount, lineDiscount, phoneKey } from './pricing.js';
+import { billableQty, tierPrice, lineAmount, lineDiscount, phoneKey, keptLines, returnEffect, code128 } from './pricing.js';
 
 // ---------- helpers ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -161,7 +161,7 @@ async function quickItem(code, onSaved, askStock = true) {
 // ---------- start, login ----------
 async function start() {
   const s = await api('GET', '/state');
-  Object.assign(state, { itemDiscount: s.itemDiscount, user: s.user, settings: s.settings, version: s.version, license: s.license || { status: 'active', until: '-', daysLeft: 999 }, support: s.support });
+  Object.assign(state, { itemDiscount: s.itemDiscount, returns: s.returns, user: s.user, settings: s.settings, version: s.version, license: s.license || { status: 'active', until: '-', daysLeft: 999 }, support: s.support });
   document.title = `${s.settings.shop_name} POS`;
   if (s.user) { if (state.view !== 'pos' && !isAdmin()) state.view = 'pos'; return shell(); }
   const setup = s.needsSetup;
@@ -575,7 +575,7 @@ async function copyToCart(bill) {
   cart = {
     ...newCart(), discount: bill.discount, name: bill.customer_name || '', phone: bill.customer_phone || '', notes: bill.notes,
     fromQuote: bill.kind === 'quote' && !bill.converted_to ? bill.id : null,
-    items: bill.items.map((i) => {
+    items: bill.items.filter((i) => i.return_of == null).map((i) => {
       const product = products.find((p) => p.id === i.product_id && p.pricing === i.pricing) || null;
       const item = {
         product, description: i.description, pricing: i.pricing, qty: i.qty, unit_price: i.unit_price, manual: true,
@@ -595,6 +595,8 @@ async function copyToCart(bill) {
 const sizeText = (i) => (i.pricing === 'sqft' ? `${qtyText(i.width)} × ${qtyText(i.height)} ${i.size_unit}` : '');
 
 function printBill(b, ticket = false) {
+  // A job ticket lists what still has to be made, so returned items are taken off it.
+  const lines = ticket ? keptLines(b).filter((i) => i.left > 0).map((i) => ({ ...i, qty: i.left })) : b.items;
   const s = state.settings;
   const title = ticket ? 'JOB TICKET' : b.kind === 'quote' ? 'QUOTATION' : b.voided ? 'CANCELLED BILL' : 'BILL';
   const el = $('#print');
@@ -606,7 +608,7 @@ function printBill(b, ticket = false) {
     ${b.due_date && h`<div><b>Due date: ${b.due_date}</b></div>`}
     ${b.notes && h`<div>Notes: ${b.notes}</div>`}
     <table><thead><tr><th>Item</th><th class="n">Qty</th>${!ticket && h`<th class="n">Amount</th>`}</tr></thead>
-    <tbody>${b.items.map((i) => h`<tr><td>${i.description}<div class="muted">${sizeText(i)}
+    <tbody>${lines.map((i) => h`<tr><td>${i.return_of != null && h`<b>Returned:</b> `}${i.description}<div class="muted">${sizeText(i)}
       ${!ticket && ` @ ${amount(i.unit_price)}${i.pricing === 'sqft' ? ' / sq.ft' : ''}`}</div>
       ${!ticket && i.discount > 0 && h`<div class="muted">Discount ${i.discount_pct > 0 && `${i.discount_pct}% `}-${amount(i.discount)}</div>`}</td>
       <td class="n">${qtyText(i.qty)}</td>${!ticket && h`<td class="n">${amount(i.amount)}</td>`}</tr>`)}</tbody></table>
@@ -614,13 +616,115 @@ function printBill(b, ticket = false) {
       ${b.discount > 0 && h`<div class="sum"><span>Subtotal</span><span>${amount(b.subtotal)}</span></div>
         <div class="sum"><span>Discount</span><span>-${amount(b.discount)}</span></div>`}
       <div class="sum total"><span>Total</span><span>${money(b.total)}</span></div>
-      ${b.kind === 'sale' && !b.voided && h`${b.payments.length > 1 && b.payments.map((p, n) => h`<div class="sum"><span>${n ? 'Payment' : 'First payment'} ${p.created_at.slice(0, 10)}</span><span>${amount(p.amount)}</span></div>`)}
+      ${b.kind === 'sale' && !b.voided && h`${b.payments.length > 1 && b.payments.map((p, n) => h`<div class="sum"><span>${p.amount < 0 ? 'Refund' : n ? 'Payment' : 'First payment'} ${p.created_at.slice(0, 10)}</span><span>${amount(p.amount)}</span></div>`)}
         <div class="sum"><span>${b.payments.length > 1 ? 'Total paid' : 'Paid'}</span><span>${amount(b.paid)}</span></div>
         ${b.balance > 0 && h`<div class="sum"><b>Balance</b><b>${amount(b.balance)}</b></div>`}`}</div>
       <hr><p class="center pre">${s.footer}</p>`}`);
   const height = Math.ceil(el.offsetHeight * 25.4 / 96) + 4;
   $('#page-size').textContent = s.paper === 'A4' ? '@page { size: A4; margin: 14mm; }' : `@page { size: 80mm ${Math.max(height, 81)}mm; margin: 0; }`;
   window.print();
+}
+
+// ---------- barcode stickers ----------
+// Sizes in mm. Sheets have a fixed grid; on a roll every sticker is its own page.
+const STICKERS = {
+  a65: { name: 'A4 sheet, 65 stickers (38 × 21 mm)', w: 38.1, h: 21.2, cols: 5, rows: 13, left: 4.75, top: 10.7, stepX: 40.6, stepY: 21.2 },
+  a40: { name: 'A4 sheet, 40 stickers (52 × 30 mm)', w: 52.5, h: 29.7, cols: 4, rows: 10, left: 0, top: 0, stepX: 52.5, stepY: 29.7 },
+  a24: { name: 'A4 sheet, 24 stickers (70 × 37 mm)', w: 70, h: 37, cols: 3, rows: 8, left: 0, top: 0.5, stepX: 70, stepY: 37 },
+  r50: { name: 'Label roll 50 × 25 mm', w: 50, h: 25 },
+  r40: { name: 'Label roll 40 × 30 mm', w: 40, h: 30 },
+  r38: { name: 'Label roll 38 × 25 mm', w: 38, h: 25 },
+};
+let stickerItems = []; // [{ id, count }], kept until printed
+
+function barcodeSvg(code, room) {
+  const widths = code128(code);
+  const modules = widths.reduce((a, b) => a + b, 0) + 20; // 10 empty on each side
+  // Whole dots of a 203 dpi label printer (0.125 mm) keep the bars sharp.
+  const unit = Math.min(0.375, Math.floor(room / modules / 0.125) * 0.125);
+  if (unit < 0.25) throw new Error(`Barcode ${code} is too long for this sticker. Choose a bigger sticker.`);
+  let x = 10;
+  const bars = widths.map((w, n) => { const at = x; x += w; return n % 2 ? '' : h`<rect x="${at}" y="0" width="${w}" height="10"/>`; });
+  return h`<svg viewBox="0 0 ${modules} 10" preserveAspectRatio="none" style="width:${modules * unit}mm">${bars}</svg>`;
+}
+
+function printStickers(items, size, skip, showPrice) {
+  const s = STICKERS[size];
+  const sheet = s.cols * s.rows || 1;
+  const labels = items.flatMap(({ product: p, code, count }) => {
+    const label = h`<div class="st-name">${p.name}</div>${barcodeSvg(code, s.w - 1)}<div class="st-code">${code}</div>${showPrice && h`<div class="st-price">${money(p.price)}</div>`}`;
+    return Array(count).fill(label);
+  });
+  const slots = [...Array(s.cols ? skip : 0).fill(null), ...labels];
+  const pages = [];
+  for (let n = 0; n < slots.length; n += sheet) pages.push(slots.slice(n, n + sheet));
+  const el = $('#print');
+  el.className = 'stickers';
+  render(el, pages.map((page) => h`<div class="st-page" style="${s.cols ? 'width:210mm;height:296.9mm' : `width:${s.w}mm;height:${s.h - 0.1}mm`}">
+    ${page.map((label, n) => label && h`<div class="st" style="width:${s.w}mm;height:${s.h}mm;left:${s.cols ? s.left + (n % s.cols) * s.stepX : 0}mm;top:${s.cols ? s.top + Math.floor(n / s.cols) * s.stepY : 0}mm">${label}</div>`)}</div>`));
+  $('#page-size').textContent = `@page { size: ${s.cols ? 'A4' : `${s.w}mm ${s.h}mm`}; margin: 0; }`;
+  window.print();
+}
+
+// Opens the sticker list. Items can be handed in (from a product, or goods just received) or searched for here.
+async function stickers(add = []) {
+  const products = await api('GET', '/products');
+  for (const a of add) {
+    const line = stickerItems.find((i) => i.id === a.id);
+    if (line) line.count = a.count; else stickerItems.push({ ...a });
+  }
+  stickerItems = stickerItems.filter((i) => products.some((p) => p.id === i.id));
+  const product = (id) => products.find((p) => p.id === id);
+  const saved = localStorage.getItem('stickerSize');
+  openForm('Print barcode stickers', h`<label>Add an item by name<input id="st-q" type="search" autocomplete="off"></label><div class="cats" id="st-hits" style="margin:0"></div>
+    <div id="st-list"></div>
+    <label>Sticker paper<select name="size">${options(Object.fromEntries(Object.entries(STICKERS).map(([k, s]) => [k, s.name])), STICKERS[saved] ? saved : 'a65')}</select></label>
+    <label id="st-from">First empty sticker on the sheet (1 = new sheet)<input name="from" inputmode="numeric" value="1"></label>
+    <label class="check"><input type="checkbox" name="price" checked> Show the price</label>
+    <p class="muted" style="margin:0">Items without a barcode get one now. In the print window set Scale to 100 and Margins to None.</p>`, async (v) => {
+    const size = STICKERS[v.size];
+    const from = size.cols ? num(v.from) : 1;
+    if (!stickerItems.length) throw new Error('Add at least one item');
+    if (stickerItems.some((i) => !Number.isInteger(i.count) || i.count < 1)) throw new Error('Enter how many stickers for each item');
+    if (stickerItems.reduce((n, i) => n + i.count, 0) > 2000) throw new Error('Print up to 2000 stickers at a time');
+    if (!Number.isInteger(from) || from < 1 || from > (size.cols * size.rows || 1)) throw new Error(`The first sticker must be from 1 to ${size.cols * size.rows}`);
+    const items = [];
+    for (const i of stickerItems) {
+      const p = product(i.id);
+      if (!p.barcodes.length) p.barcodes = [(await api('POST', `/products/${p.id}/barcode`, {})).code];
+      items.push({ product: p, code: p.barcodes[0], count: i.count });
+    }
+    localStorage.setItem('stickerSize', v.size);
+    printStickers(items, v.size, from - 1, !!v.price);
+    stickerItems = [];
+    if (state.view === 'products') refresh();
+  }, 'Print');
+  const draw = () => render($('#st-list'), stickerItems.length ? h`<div class="table-wrap" style="margin:0"><table><thead><tr><th>Item</th><th class="n">Stickers</th><th></th></tr></thead>
+    <tbody>${stickerItems.map((i, n) => h`<tr><td><b>${product(i.id).name}</b><div class="muted">${product(i.id).barcodes[0] || 'New barcode'}, ${money(product(i.id).price)}</div></td>
+      <td class="n"><input class="cell" inputmode="numeric" data-n="${n}" value="${i.count}" aria-label="Stickers for ${product(i.id).name}"></td>
+      <td><button type="button" class="x" data-drop="${n}" aria-label="Remove ${product(i.id).name}">×</button></td></tr>`)}</tbody></table></div>` : h`<p class="muted" style="margin:0">No items yet.</p>`);
+  const q = $('#st-q');
+  const hits = () => {
+    const words = q.value.toLowerCase().split(/\s+/).filter(Boolean);
+    return words.length ? products.filter((p) => words.every((w) => p.name.toLowerCase().includes(w))).slice(0, 8) : [];
+  };
+  const pick = (p) => {
+    if (!stickerItems.some((i) => i.id === p.id)) stickerItems.push({ id: p.id, count: 1 });
+    q.value = '';
+    render($('#st-hits'), '');
+    draw();
+    q.focus();
+  };
+  q.oninput = () => render($('#st-hits'), hits().map((p) => h`<button type="button" data-pick="${p.id}">${p.name}</button>`));
+  q.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); if (hits()[0]) pick(hits()[0]); } };
+  $('#st-hits').onclick = (e) => { const b = e.target.closest('[data-pick]'); if (b) pick(product(Number(b.dataset.pick))); };
+  $('#st-list').oninput = (e) => { stickerItems[e.target.dataset.n].count = num(e.target.value); };
+  $('#st-list').onclick = (e) => { const b = e.target.closest('[data-drop]'); if (b) { stickerItems.splice(b.dataset.drop, 1); draw(); } };
+  const size = $('[name=size]', dialog);
+  size.onchange = () => { $('#st-from').hidden = !STICKERS[size.value].cols; };
+  size.onchange();
+  draw();
+  if (!stickerItems.length) q.focus();
 }
 
 // ---------- bill details ----------
@@ -633,7 +737,8 @@ function whatsappLink(b) {
       : `bill ${b.number}: total ${money(b.total)}, balance ${money(b.balance)}.`;
   return `https://wa.me/${phone}?text=${encodeURIComponent(`Hello ${b.customer_name}, ${message} - ${state.settings.shop_name}`)}`;
 }
-const billTag = (b) => (b.voided ? h`<span class="tag void">Cancelled</span>`
+const billTag = (b) => h`${mainTag(b)} ${!!b.has_returns && !b.voided && h`<span class="tag low">Return</span>`}`;
+const mainTag = (b) => (b.voided ? h`<span class="tag void">Cancelled</span>`
   : b.kind === 'quote' ? h`<span class="tag ${b.converted_to ? 'ok' : ''}">${b.converted_to ? 'Billed' : 'Open'}</span>`
     : h`<span class="tag ${b.status}">${STATUS[b.status]}</span>`);
 
@@ -641,12 +746,13 @@ async function showBill(id) {
   const b = await api('GET', `/invoices/${id}`);
   const sale = b.kind === 'sale' && !b.voided;
   const wa = !b.voided && whatsappLink(b);
+  const canReturn = sale && isAdmin() && state.returns && keptLines(b).some((i) => i.left > 0);
   openDialog(b.number, h`<div>${billTag(b)} <span class="muted">${b.created_at.slice(0, 16)}, by ${b.user_name}</span>
       ${b.customer_name && h`<div><b>${b.customer_name}</b> ${b.customer_phone}</div>`}
       ${b.due_date && h`<div>Due date: ${b.due_date}</div>`}${b.notes && h`<div>Notes: ${b.notes}</div>`}
       ${!!b.voided && h`<div class="owe">Cancelled: ${b.void_reason}</div>`}</div>
     <div class="table-wrap" style="margin:0"><table><thead><tr><th>Item</th><th class="n">Qty</th><th class="n">Price</th><th class="n">Amount</th></tr></thead>
-      <tbody>${b.items.map((i) => h`<tr><td>${i.description}<div class="muted">${sizeText(i)}${i.discount > 0 && ` Discount ${i.discount_pct > 0 ? `${i.discount_pct}% ` : ''}-${amount(i.discount)}`}</div></td><td class="n">${qtyText(i.qty)}</td>
+      <tbody>${b.items.map((i) => h`<tr><td>${i.return_of != null && h`<b class="owe">Returned ${i.returned_at.slice(0, 10)}:</b> `}${i.description}<div class="muted">${sizeText(i)}${i.discount > 0 && ` Discount ${i.discount_pct > 0 ? `${i.discount_pct}% ` : ''}-${amount(i.discount)}`}</div></td><td class="n">${qtyText(i.qty)}</td>
         <td class="n">${amount(i.unit_price)}</td><td class="n">${amount(i.amount)}</td></tr>`)}</tbody></table></div>
     <div>${b.discount > 0 && h`<div class="sum"><span>Discount</span><span>-${amount(b.discount)}</span></div>`}
       <div class="sum total"><span>Total</span><span>${money(b.total)}</span></div>
@@ -661,6 +767,7 @@ async function showBill(id) {
       ${sale && h`<button class="btn" id="p-ticket">Print job ticket</button>`}
       ${wa && h`<a class="btn" style="text-decoration:none;color:inherit" href="${wa}" target="_blank" rel="noopener">WhatsApp</a>`}
       <button class="btn" id="copy">${b.kind === 'quote' && !b.converted_to ? 'Make bill' : 'Copy to new bill'}</button>
+      ${canReturn && h`<button class="btn" id="return">Return items</button>`}
       ${sale && isAdmin() && h`<button class="btn danger" id="void">Cancel bill</button>`}</div>`);
   const done = async (message) => { toast(message); if (state.view !== 'pos') refresh(); await showBill(id); };
   $('#p-bill').onclick = () => printBill(b);
@@ -685,6 +792,7 @@ async function showBill(id) {
       await done('Status changed');
     });
   }
+  if (canReturn) $('#return').onclick = () => returnItems(b);
   if ($('#void')) {
     $('#void').onclick = () => openForm(`Cancel ${b.number}`, h`<p style="margin:0">Stock goes back.
       ${b.paid > 0 && `Return ${money(b.paid)} to the customer.`} This cannot be undone.</p>
@@ -694,6 +802,39 @@ async function showBill(id) {
       return 'keep';
     }, 'Cancel this bill');
   }
+}
+// Takes back one or more items without cancelling the whole bill.
+function returnItems(b) {
+  const lines = keptLines(b).filter((i) => i.left > 0);
+  openForm(`Return items from ${b.number}`, h`<div class="table-wrap" style="margin:0"><table><thead><tr><th>Item</th><th class="n">Sold</th><th class="n">Return how many</th></tr></thead>
+      <tbody>${lines.map((i) => h`<tr><td>${i.description}<div class="muted">${sizeText(i)}</div></td><td class="n">${qtyText(i.left)}</td>
+        <td class="n"><input class="cell" inputmode="decimal" data-id="${i.id}" placeholder="0" aria-label="Return how many of ${i.description}"></td></tr>`)}</tbody></table></div>
+    <div id="r-sum"></div>
+    <label id="r-method">Give the money back by<select name="method">${options(METHOD)}</select></label>
+    <label class="check"><input type="checkbox" name="restock" checked> Put back into stock (untick if damaged)</label>`, async (v, form) => {
+    const items = picks();
+    if (!items.length) throw new Error('Enter how many are returned');
+    returnEffect(b, items);
+    const done = await api('POST', `/invoices/${b.id}/return`, { items, method: v.method, restock: !!v.restock });
+    if (state.view !== 'pos') refresh();
+    toast(done.refund > 0 ? `Returned. Give back ${money(done.refund)}` : 'Returned. Nothing to give back');
+    await showBill(b.id);
+    return 'keep';
+  }, 'Save return');
+  const picks = () => $$('[data-id]', dialog).filter((x) => x.value.trim() && num(x.value) !== 0).map((x) => ({ id: Number(x.dataset.id), qty: num(x.value) }));
+  const draw = () => {
+    let r = null;
+    $('.error', dialog).textContent = '';
+    if (picks().length) try { r = returnEffect(b, picks()); } catch (e) { $('.error', dialog).textContent = e.message; }
+    $('#r-method').hidden = !(r?.refund > 0);
+    render($('#r-sum'), r ? h`<div class="sum"><span>New bill total</span><span>${amount(r.total)}</span></div>
+      ${b.balance > 0 && h`<div class="sum"><span>Balance to pay</span><span>${amount(r.balance)}</span></div>`}
+      <div class="sum total"><span>Give back to customer</span><span>${money(r.refund)}</span></div>` : '');
+  };
+  $$('[data-id]', dialog).forEach((x) => { x.oninput = draw; });
+  if (lines.length === 1 && lines[0].left === 1) $('[data-id]', dialog).value = '1';
+  draw();
+  $('[data-id]', dialog).focus();
 }
 // Adds a line to an order that is not delivered yet, then returns to the screen it was opened from.
 function addCharge(b, back) {
@@ -711,7 +852,7 @@ function addCharge(b, back) {
 async function deliverOrder(id) {
   const b = await api('GET', `/invoices/${id}`);
   openForm(`Deliver ${b.number}`, h`<div><b>${b.customer_name}</b> ${b.customer_phone}
-      <div class="muted">${b.items.map((i) => `${i.description} ${sizeText(i)} × ${qtyText(i.qty)}`).join(', ')}</div></div>
+      <div class="muted">${keptLines(b).filter((i) => i.left > 0).map((i) => `${i.description} ${sizeText(i)} × ${qtyText(i.left)}`).join(', ')}</div></div>
     <div><div class="sum"><span>Order total</span><span>${amount(b.total)}</span></div>
       <div class="sum"><span>Already paid</span><span>${amount(b.paid)}</span></div>
       <div class="sum total"><span>Balance to collect</span><span>${money(b.balance)}</span></div></div>
@@ -1002,7 +1143,7 @@ async function viewProducts(main) {
   rows.sort((a, b) => names.indexOf(a.category) - names.indexOf(b.category) || a.id - b.id);
   render(main, h`<div class="head"><h1>Products and prices</h1><input type="search" id="q" placeholder="Scan or search" value="${productFilter.q}" aria-label="Search products">
       <select id="category" aria-label="Category">${options(Object.fromEntries(['All', ...names].map((n) => [n, n === 'All' ? 'All categories' : n])), productFilter.category)}</select>
-      <button class="btn" id="cats">Edit categories</button><button class="btn" id="import">Import from Excel</button><button class="btn primary" id="add">Add product</button></div>
+      <button class="btn" id="cats">Edit categories</button><button class="btn" id="import">Import from Excel</button>${state.returns && h`<button class="btn" id="stickers">Print stickers</button>`}<button class="btn primary" id="add">Add product</button></div>
     <div id="list"></div>`);
   const draw = () => {
     const words = productFilter.q.toLowerCase().split(/\s+/).filter(Boolean);
@@ -1023,7 +1164,7 @@ async function viewProducts(main) {
     const shared = materials.filter((m) => !m.product_id);
     const uses = p.own_stock ? 'own' : p.material_id || '';
     openForm(p.id ? 'Edit product' : 'Add product', h`<label>Name<input name="name" required value="${p.name}"></label>
-      <label>Barcode (scan now; one per line if there are several)<textarea name="barcodes" data-scan rows="2">${(p.barcodes || []).join('\n')}</textarea></label>
+      <label>Barcode, optional (scan it now; one per line if there are several)<textarea name="barcodes" data-scan rows="2" placeholder="No barcode? Leave empty">${(p.barcodes || []).join('\n')}</textarea></label>
       <div class="two"><label>Category<select name="category" required>${options(Object.fromEntries(names.map((n) => [n, n])), p.category)}</select></label>
         <label>Price is for<select name="pricing">${options({ unit: 'Each piece or page', sqft: 'Square foot (width × height)' }, p.pricing)}</select></label>
         <label>Selling price<input name="price" inputmode="decimal" required value="${p.price != null && plain(p.price)}"></label>
@@ -1037,7 +1178,7 @@ async function viewProducts(main) {
       <details ${p.tiers.length || p.min_charge ? 'open' : ''}><summary>Bulk prices and minimum charge</summary><div id="tiers">${[...p.tiers, {}].map(tierRow)}</div>
         <button type="button" class="btn small" id="more" style="margin:8px 0">Add another bulk price</button>
         <label>Minimum charge per line<input name="min_charge" inputmode="decimal" value="${plain(p.min_charge || 0)}"></label></details>
-      ${p.id && h`<div><button type="button" class="btn small danger" id="del">Remove product</button></div>`}`,
+      ${p.id && h`<div>${state.returns && h`<button type="button" class="btn small" id="sticker">Print stickers</button> `}<button type="button" class="btn small danger" id="del">Remove product</button></div>`}`,
     async (v, el) => {
       const tiers = $$('.tier', el).map((r) => [$('[data-min]', r).value.trim(), $('[data-price]', r).value.trim()]).filter(([a, b]) => a || b);
       if (tiers.some(([a, b]) => !a || !b)) throw new Error('Each bulk price needs both a quantity and a price');
@@ -1058,6 +1199,7 @@ async function viewProducts(main) {
     toggle();
     $('#more').onclick = () => $('#tiers').insertAdjacentHTML('beforeend', esc(tierRow()));
     if (p.id) {
+      if (state.returns) $('#sticker').onclick = (e) => act(e.target, () => stickers([{ id: p.id, count: 1 }]));
       $('#del').onclick = (e) => {
         if (confirm(`Remove ${p.name}? Old bills keep it.`)) act(e.target, async () => { await api('DELETE', `/products/${p.id}`); dialog.close(); refresh(); });
       };
@@ -1069,6 +1211,7 @@ async function viewProducts(main) {
   };
   $('#cats', main).onclick = (e) => act(e.target, manageCategories);
   $('#import', main).onclick = importItems;
+  if (state.returns) $('#stickers', main).onclick = (e) => act(e.target, () => stickers());
   $('#add', main).onclick = () => form();
   $('#list', main).onclick = (e) => { const r = e.target.closest('[data-edit]'); if (r) form(rows.find((p) => p.id === Number(r.dataset.edit))); };
 }
@@ -1159,9 +1302,12 @@ async function viewReceive(main) {
       items: intake.items.map((i) => ({ product_id: i.id, qty: i.qty, cost: i.cost, price: i.price })),
     });
     const n = intake.items.length;
+    // Goods that came without a barcode need stickers: one for each piece received.
+    const bare = intake.items.filter((i) => !products.find((p) => p.id === i.id)?.barcodes.length).map((i) => ({ id: i.id, count: Math.max(1, Math.round(i.qty)) }));
     intake = newIntake();
     refresh();
     toast(`${n} item${n === 1 ? '' : 's'} added to stock`);
+    if (state.returns && bare.length) await stickers(bare);
   });
   draw();
   q.focus();

@@ -236,6 +236,14 @@ details summary { cursor: pointer; font-weight: 600; margin-bottom: 8px; }
 #print hr { border: 0; border-top: 1px dashed #000; margin: 6px 0; }
 #print.pA4 .totals { width: 75mm; margin-left: auto; }
 #print.pA4 th, #print.pA4 td { padding: 7px 6px 7px 0; }
+#print.stickers { font-family: Arial, sans-serif; }
+.st-page { position: relative; overflow: hidden; break-after: page; }
+.st-page:last-child { break-after: auto; }
+.st { position: absolute; box-sizing: border-box; padding: 1.2mm .5mm; display: flex; flex-direction: column; align-items: center; justify-content: center; overflow: hidden; line-height: 1.15; }
+.st svg { flex: 1 1 0; min-height: 6mm; max-height: 14mm; margin: .6mm 0; shape-rendering: crispEdges; }
+.st-name { font-size: 2.6mm; max-width: 92%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.st-code { font-size: 2.3mm; letter-spacing: .3mm; }
+.st-price { font-size: 3.2mm; font-weight: 700; }
 @media print {
   body { background: #fff; }
   #app, #toast, dialog { display: none !important; }

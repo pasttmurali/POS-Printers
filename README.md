@@ -18,6 +18,9 @@ Printing shop-க்கான billing system. Internet தேவையில்�
 - **Bill:** New bill-ல் scan செய்தால் item சேரும். மீண்டும் scan செய்தால் ஒன்று கூடும். 12 வேண்டுமானால் `12*` type செய்து scan செய்யவும்.
 - **புதிய item:** தெரியாத barcode-ஐ scan செய்தால் admin-க்கு "New item" திறக்கும்.
 - **சரக்கு வரும்போது:** Receive goods-ல் scan செய்து எண்ணிக்கை, cost, விலை போடவும்.
+- **Barcode இல்லாத items:** Products > Print stickers. பெயரைத் தேடி, எத்தனை sticker என்று போட்டு Print செய்யவும். Barcode தானாக உருவாகும்.
+  Print window-ல் Scale 100, Margins None என்று வைக்கவும். முதலில் சாதாரண paper-ல் ஒரு தடவை print செய்து இடம் சரியா என்று பார்க்கவும்.
+- **Return:** Bills-ல் bill-ஐத் திறந்து Return items. திரும்பும் எண்ணிக்கையைப் போட்டால் கொடுக்க வேண்டிய பணம் தெரியும். Admin மட்டும் செய்யலாம்.
 - **நிறைய items:** Products > Import from Excel. Columns: Barcode, Name, Category, Selling price, Cost price, Stock.
 
 ## Backup
