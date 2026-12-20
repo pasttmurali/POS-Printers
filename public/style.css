@@ -36,6 +36,7 @@ label.check { display: flex; gap: 8px; align-items: center; color: var(--ink); f
 .side nav button:hover { background: #24313d; }
 .side nav button[aria-current=page] { background: #2b3a47; color: #fff; border-color: #00a0c6; font-weight: 600; }
 .side .notice { margin: 0 0 8px; padding: 8px 10px; border-radius: 6px; background: var(--warn-soft); color: var(--warn); }
+.side .who #cam[aria-pressed=true] { background: #00a0c6; border-color: #00a0c6; }
 .side .who #help { margin: 0 0 12px; }
 .side .who { padding: 14px 16px; font-size: 13px; color: #ccd5dd; }
 .side .who button { margin-top: 6px; background: none; color: #fff; border-color: #5b6875; }
@@ -206,6 +207,15 @@ details summary { cursor: pointer; font-weight: 600; margin-bottom: 8px; }
 .recovery { margin: 0; padding: 18px; text-align: center; font: 700 26px/1.2 Consolas, monospace; letter-spacing: .05em; background: var(--soft); border-radius: 8px; user-select: all; }
 .login .link { justify-self: start; }
 
+/* Beside the menu, clear of the bill total. A dialog needs that space, so then it moves to the right. */
+#dialog[open] ~ #camera { inset: auto 18px 18px auto; }
+#camera { position: fixed; inset: auto auto 18px 196px; margin: 0; width: 300px; padding: 10px 12px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fff; box-shadow: 0 8px 30px rgb(0 0 0 / .25); }
+.cam-head { display: flex; justify-content: space-between; align-items: center; }
+.cam-view { position: relative; aspect-ratio: 4 / 3; border-radius: 6px; overflow: hidden; background: #000; }
+.cam-view video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+.cam-view::after { content: ''; position: absolute; left: 10%; right: 10%; top: 50%; border-top: 2px solid #e5261f; opacity: .7; }
+#camera p { margin: 8px 0 0; font-size: 13px; overflow-wrap: anywhere; }
+#camera select { margin-top: 8px; width: 100%; }
 #toast { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); background: var(--ink); color: #fff; padding: 11px 20px; border-radius: 8px; opacity: 0; pointer-events: none; transition: opacity .15s; z-index: 10; max-width: 90vw; }
 #toast:popover-open { inset: auto auto 22px 50%; margin: 0; border: 0; }
 #toast.show { opacity: 1; }
@@ -246,6 +256,6 @@ details summary { cursor: pointer; font-weight: 600; margin-bottom: 8px; }
 .st-price { font-size: 3.2mm; font-weight: 700; }
 @media print {
   body { background: #fff; }
-  #app, #toast, dialog { display: none !important; }
+  #app, #toast, #camera, dialog { display: none !important; }
   #print { position: static; }
 }

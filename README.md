@@ -15,6 +15,8 @@ Printing shop-க்கான billing system. Internet தேவையில்�
 ## Barcode scanner, புத்தகங்கள், பேனைகள்
 
 - USB அல்லது Bluetooth scanner எதுவும் வேலை செய்யும்: keyboard mode-ல், code-க்குப் பிறகு Enter அனுப்பும்படி இருக்க வேண்டும் (பெரும்பாலும் அப்படியே வரும்).
+- **Scanner இல்லாதபோது:** இடது பக்கம் கீழே Camera scan. Laptop camera முன் barcode-ஐ 15-20 cm தூரத்தில் பிடிக்கவும். Scanner வாங்கியதும்
+  USB-ல் குத்தினால் போதும்; எதையும் மாற்ற வேண்டாம். Camera படிக்கும் library: zxing-wasm 3.1.9 (`public\zxing`).
 - **Bill:** New bill-ல் scan செய்தால் item சேரும். மீண்டும் scan செய்தால் ஒன்று கூடும். 12 வேண்டுமானால் `12*` type செய்து scan செய்யவும்.
 - **புதிய item:** தெரியாத barcode-ஐ scan செய்தால் admin-க்கு "New item" திறக்கும்.
 - **சரக்கு வரும்போது:** Receive goods-ல் scan செய்து எண்ணிக்கை, cost, விலை போடவும்.

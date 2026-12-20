@@ -71,6 +71,8 @@ function openDialog(title, content) {
     <button class="x" data-close aria-label="Close">×</button></div>${content}</div>`);
   $('[data-close]', dialog).onclick = () => dialog.close();
   if (!dialog.open) dialog.showModal();
+  // Keep the camera picture above the dialog that just opened.
+  if (camera && $('#camera').matches(':popover-open')) { $('#camera').hidePopover(); $('#camera').showPopover(); }
 }
 function openForm(title, fields, onSave, saveLabel = 'Save') {
   openDialog(title, h`<form class="dlg" style="padding:0">${fields}
@@ -108,32 +110,126 @@ document.addEventListener('keydown', (e) => {
   e.stopImmediatePropagation();
   const typed = el && /^(INPUT|TEXTAREA)$/.test(el.tagName) && el.type !== 'checkbox';
   if (typed) { el.value = before; el.dispatchEvent(new Event('input', { bubbles: true })); }
+  takeScan(text, typed ? before : '');
+}, true);
+// Every barcode comes through here, from a scanner or from the camera. Returns false if this screen has no use for it.
+function takeScan(text, before) {
   if (dialog.open) {
     const target = $('[data-scan]', dialog);
-    if (!target) return;
+    if (!target) return false;
     const codes = target.value.split(/\s+/).filter(Boolean);
     if (!codes.includes(text)) target.value = [...codes, text].join('\n');
-    return;
+    return true;
   }
-  onScan?.(text, typed ? before : '');
-}, true);
+  if (!onScan) return false;
+  onScan(text, before);
+  return true;
+}
 // Some scanners add or drop the leading 0 of a 12-digit code.
 const findByCode = (products, code) => {
   const key = code.replace(/^0+(?=\d{11,12}$)/, '');
   return products.find((p) => (p.barcodes || []).some((c) => c === code || c.replace(/^0+(?=\d{11,12}$)/, '') === key));
 };
 let audio;
-function errorSound() {
+const errorSound = () => beep(220, 0.35);
+function beep(pitch, seconds) {
   try {
     audio ??= new AudioContext();
     const tone = audio.createOscillator();
     const volume = audio.createGain();
     volume.gain.value = 0.15;
-    tone.frequency.value = 220;
+    tone.frequency.value = pitch;
     tone.connect(volume).connect(audio.destination);
     tone.start();
-    tone.stop(audio.currentTime + 0.35);
+    tone.stop(audio.currentTime + seconds);
   } catch { /* Sound is only an extra; the message on screen is enough. */ }
+}
+
+// ---------- camera as a scanner ----------
+// For trying the POS, or when the scanner is broken. The small camera window stays open while bills are made,
+// and a real scanner works at the same time.
+let camera = null; // { stream, stop }
+let reader; // loaded the first time it is needed
+const loadReader = () => (reader ??= new Promise((resolve, reject) => {
+  const script = document.createElement('script');
+  script.src = '/zxing/reader.js';
+  script.onload = () => {
+    window.ZXingWASM.prepareZXingModule({ overrides: { locateFile: () => '/zxing/reader.wasm' } });
+    resolve(window.ZXingWASM);
+  };
+  script.onerror = () => { reader = null; script.remove(); reject(new Error('The camera reader could not be loaded')); };
+  document.head.append(script);
+}));
+function closeCamera() {
+  camera?.stop();
+  camera = null;
+  const box = $('#camera');
+  if (box.matches(':popover-open')) box.hidePopover();
+  render(box, '');
+  $('#cam')?.setAttribute('aria-pressed', 'false');
+}
+async function openCamera(deviceId = localStorage.getItem('camera')) {
+  closeCamera();
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error('The camera works only on the computer that runs the POS');
+  const zxing = await loadReader();
+  let stream;
+  const ask = (id) => navigator.mediaDevices.getUserMedia({ video: {
+    ...(id ? { deviceId: { exact: id } } : { facingMode: 'environment' }), width: { ideal: 1920 }, height: { ideal: 1080 } } });
+  try {
+    // The camera chosen last time may have been unplugged.
+    stream = await ask(deviceId).catch((e) => { if (deviceId && e.name === 'OverconstrainedError') return ask(); throw e; });
+  } catch (e) {
+    throw new Error({ NotAllowedError: 'The camera is blocked. Click the camera sign beside the address, choose Allow, and try again.',
+      NotFoundError: 'No camera was found on this computer.',
+      NotReadableError: 'Another program is using the camera. Close it and try again.' }[e.name] || `The camera did not start: ${e.message}`);
+  }
+  let running = true;
+  camera = { stop: () => { running = false; stream.getTracks().forEach((t) => t.stop()); } };
+  const using = stream.getVideoTracks()[0].getSettings().deviceId;
+  const found = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+  const box = $('#camera');
+  render(box, h`<div class="cam-head"><b>Camera scan</b><button class="x" aria-label="Close camera">×</button></div>
+    <div class="cam-view"><video muted playsinline></video></div><p id="cam-text" role="status">Hold the barcode flat, 15 to 20 cm away</p>
+    ${found.length > 1 && h`<select aria-label="Camera">${options(Object.fromEntries(found.map((d, n) => [d.deviceId, d.label || `Camera ${n + 1}`])), using)}</select>`}`);
+  $('.x', box).onclick = closeCamera;
+  if ($('select', box)) $('select', box).onchange = (e) => { localStorage.setItem('camera', e.target.value); act(null, () => openCamera(e.target.value)); };
+  stream.getVideoTracks()[0].onended = () => { if (running) { closeCamera(); toast('The camera was disconnected', true); } };
+  box.showPopover();
+  $('#cam')?.setAttribute('aria-pressed', 'true');
+  const video = $('video', box);
+  video.srcObject = stream;
+  await video.play();
+
+  const canvas = document.createElement('canvas');
+  const draw = canvas.getContext('2d', { willReadFrequently: true });
+  let last = ''; // read in the frame before
+  let taken = ''; // already sent; counts again only after it has left the picture
+  let seen = 0;
+  const look = async () => {
+    if (!running) return;
+    if (video.videoWidth) {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      draw.drawImage(video, 0, 0);
+      const [hit] = await zxing.readBarcodes(draw.getImageData(0, 0, canvas.width, canvas.height), {
+        formats: ['EAN13', 'EAN8', 'UPCA', 'UPCE', 'Code128', 'Code39'], tryHarder: true, maxNumberOfSymbols: 1 });
+      if (!running) return;
+      const code = hit?.isValid && hit.text.length >= 6 ? hit.text : '';
+      if (code && code === taken) seen = Date.now();
+      else if (taken && Date.now() - seen > 1000) taken = '';
+      // The same code in two frames running, so a blurred picture cannot give a wrong number.
+      if (code && code === last && code !== taken) {
+        taken = code;
+        seen = Date.now();
+        const used = takeScan(code, '');
+        if (used) beep(1200, 0.1);
+        $('#cam-text').textContent = used ? `Read: ${code}. Take it away before the next one.` : `Read ${code}, but this screen does not use barcodes`;
+      }
+      last = code;
+    }
+    setTimeout(look, 120);
+  };
+  look().catch((e) => { if (running) { closeCamera(); toast(`Camera scan stopped: ${e.message}`, true); } });
 }
 
 // A new item for sale, asked for when an unknown barcode is scanned. Calls back with its id.
@@ -161,7 +257,7 @@ async function quickItem(code, onSaved, askStock = true) {
 // ---------- start, login ----------
 async function start() {
   const s = await api('GET', '/state');
-  Object.assign(state, { itemDiscount: s.itemDiscount, returns: s.returns, user: s.user, settings: s.settings, version: s.version, license: s.license || { status: 'active', until: '-', daysLeft: 999 }, support: s.support });
+  Object.assign(state, { itemDiscount: s.itemDiscount, returns: s.returns, camera: s.camera, user: s.user, settings: s.settings, version: s.version, license: s.license || { status: 'active', until: '-', daysLeft: 999 }, support: s.support });
   document.title = `${s.settings.shop_name} POS`;
   if (s.user) { if (state.view !== 'pos' && !isAdmin()) state.view = 'pos'; return shell(); }
   const setup = s.needsSetup;
@@ -264,10 +360,11 @@ function shell() {
     <div class="shop">${state.settings.shop_name}</div>
     <nav>${Object.entries(VIEWS).filter(([, v]) => !v[2] || isAdmin())
     .map(([k, v]) => h`<button data-view="${k}">${v[0]}</button>`)}</nav>
-    <div class="who">${licenseNotice()}<button class="btn small" id="help">Help</button><br>${state.user.name}<br><button class="btn small" id="logout">Log out</button></div></aside><main></main></div>`);
+    <div class="who">${licenseNotice()}${state.camera && h`<button class="btn small" id="cam" aria-pressed="${!!camera}">Camera scan</button> `}<button class="btn small" id="help">Help</button><br>${state.user.name}<br><button class="btn small" id="logout">Log out</button></div></aside><main></main></div>`);
   $$('[data-view]').forEach((b) => { b.onclick = () => go(b.dataset.view); });
   $('#help').onclick = (e) => act(e.target, showHelp);
-  $('#logout').onclick = (e) => act(e.target, async () => { await api('POST', '/logout', {}); state.user = null; await start(); });
+  if (state.camera) $('#cam').onclick = (e) => act(e.target, async () => { if (camera) closeCamera(); else await openCamera(); });
+  $('#logout').onclick = (e) => act(e.target, async () => { await api('POST', '/logout', {}); closeCamera(); state.user = null; await start(); });
   go(state.view);
 }
 function go(view) {

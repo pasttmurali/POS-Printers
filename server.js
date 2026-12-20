@@ -311,7 +311,7 @@ export function createApp(dataDir, {
   // Route key: "METHOD /path". Handlers return the JSON to send.
   const open = {
     'GET /state': ({ req }) => ({
-      needsSetup: !get('SELECT 1 FROM users LIMIT 1'), user: currentUser(req) || null, settings: settings(), version: VERSION, itemDiscount: true, returns: true,
+      needsSetup: !get('SELECT 1 FROM users LIMIT 1'), user: currentUser(req) || null, settings: settings(), version: VERSION, itemDiscount: true, returns: true, camera: true,
       license: currentUser(req) ? license() : null, support: SELLER.whatsapp,
     }),
     'POST /setup': ({ b, res }) => {
@@ -741,8 +741,9 @@ export function createApp(dataDir, {
     res.end(JSON.stringify(result));
   }
 
-  const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
-  const FILES = new Map([['/', 'index.html'], ['/app.js', 'app.js'], ['/pricing.js', 'pricing.js'], ['/style.css', 'style.css']]);
+  const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm' };
+  const FILES = new Map([['/', 'index.html'], ['/app.js', 'app.js'], ['/pricing.js', 'pricing.js'], ['/style.css', 'style.css'],
+    ['/zxing/reader.js', 'zxing/reader.js'], ['/zxing/reader.wasm', 'zxing/reader.wasm']]);
 
   const server = createServer(async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -752,7 +753,7 @@ export function createApp(dataDir, {
       if (url.pathname.startsWith('/api/')) return await api(req, res, url);
       const file = FILES.get(url.pathname) || fail('Not found', 404);
       const data = await readFile(join(ROOT, 'public', file));
-      res.writeHead(200, { 'Content-Type': `${TYPES[extname(file)]}; charset=utf-8`, 'Cache-Control': 'no-cache' });
+      res.writeHead(200, { 'Content-Type': TYPES[extname(file)] + (file.endsWith('.wasm') ? '' : '; charset=utf-8'), 'Cache-Control': 'no-cache' });
       res.end(data);
     } catch (e) {
       if (!(e instanceof HttpError)) {

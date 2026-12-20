@@ -11,10 +11,10 @@ if (-not $Test -and $number -notmatch '^[1-9]\d{9,14}$') {
 $version = (Get-Content "$project\package.json" -Raw | ConvertFrom-Json).version
 $work = Join-Path $env:TEMP "pos-build-$([guid]::NewGuid().ToString('N'))"
 $stage = Join-Path $work 'app'
-New-Item -ItemType Directory -Force $dist, "$stage\public" | Out-Null
+New-Item -ItemType Directory -Force $dist, "$stage\public\zxing" | Out-Null
 
 Copy-Item "$project\server.js", "$project\db.js", "$project\license.js", "$project\license-public.pem", "$project\seller.json", "$project\package.json" $stage
-foreach ($f in 'index.html', 'app.js', 'pricing.js', 'style.css') { Copy-Item "$project\public\$f" "$stage\public" }
+foreach ($f in 'index.html', 'app.js', 'pricing.js', 'style.css', 'zxing\reader.js', 'zxing\reader.wasm', 'zxing\LICENSE.txt') { Copy-Item "$project\public\$f" "$stage\public\$f" }
 Copy-Item "$PSScriptRoot\start.ps1", "$PSScriptRoot\uninstall.ps1" $stage
 $node = (Get-Command node).Source
 Copy-Item $node "$stage\node.exe"
