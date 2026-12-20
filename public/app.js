@@ -1,0 +1,1274 @@
+import { billableQty, tierPrice, lineAmount, lineDiscount, phoneKey } from './pricing.js';
+
+// ---------- helpers ----------
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+// Template tag that escapes every value, so names typed by users can never become HTML.
+class Html { constructor(s) { this.s = s; } toString() { return this.s; } }
+const esc = (v) => {
+  if (v instanceof Html) return v.s;
+  if (Array.isArray(v)) return v.map(esc).join('');
+  if (v == null || v === false) return '';
+  return String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+};
+const h = (parts, ...vals) => new Html(parts.reduce((out, p, i) => out + esc(vals[i - 1]) + p));
+const render = (el, content) => { el.innerHTML = esc(content); };
+
+const state = { user: null, settings: {}, products: [], customers: [], view: 'pos' };
+const amount = (c) => (c / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const money = (c) => `${state.settings.currency} ${amount(c)}`;
+const plain = (c) => String(c / 100);
+const num = (s) => { const t = String(s).replace(/,/g, '').trim(); return t === '' ? 0 : Number(t); };
+const toCents = (s) => Math.round(num(s) * 100);
+const pad = (n) => String(n).padStart(2, '0');
+const isoDate = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const qtyText = (n) => Number(n).toLocaleString('en-US', { maximumFractionDigits: 2 });
+const isAdmin = () => state.user?.role === 'admin';
+
+const STATUS = { pending: 'Pending', designing: 'Designing', printing: 'Printing', ready: 'Ready', delivered: 'Delivered' };
+const METHOD = { cash: 'Cash', card: 'Card', bank: 'Bank transfer' };
+const options = (map, selected) => Object.entries(map).map(([k, v]) =>
+  h`<option value="${k}" ${k === String(selected ?? '') ? 'selected' : ''}>${v}</option>`);
+
+async function api(method, path, body) {
+  let res;
+  try {
+    res = await fetch(`/api${path}`, {
+      method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body && JSON.stringify(body),
+    });
+  } catch {
+    throw new Error('Cannot reach the POS. Check that the start window is still open.');
+  }
+  const data = await res.json();
+  if (res.status === 401 && state.user) { state.user = null; dialog.close(); start(); }
+  if (!res.ok) throw new Error(data.error);
+  return data;
+}
+
+let toastTimer;
+function toast(message, bad = false) {
+  const t = $('#toast');
+  // A popover sits above an open dialog.
+  t.popover = 'manual';
+  if (t.matches(':popover-open')) t.hidePopover();
+  t.showPopover();
+  t.textContent = message;
+  t.className = `show${bad ? ' bad' : ''}`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.className = ''; t.hidePopover(); }, bad ? 5000 : 2500);
+}
+// Runs an action, blocks double clicks and shows any error.
+async function act(button, fn) {
+  if (button?.disabled) return;
+  if (button) button.disabled = true;
+  try { await fn(); } catch (e) { toast(e.message, true); } finally { if (button) button.disabled = false; }
+}
+
+const dialog = $('#dialog');
+function openDialog(title, content) {
+  render(dialog, h`<div class="dlg"><div class="dlg-head"><h2>${title}</h2>
+    <button class="x" data-close aria-label="Close">×</button></div>${content}</div>`);
+  $('[data-close]', dialog).onclick = () => dialog.close();
+  if (!dialog.open) dialog.showModal();
+}
+function openForm(title, fields, onSave, saveLabel = 'Save') {
+  openDialog(title, h`<form class="dlg" style="padding:0">${fields}
+    <p class="error"></p><div class="actions"><button class="btn primary">${saveLabel}</button></div></form>`);
+  const form = $('form', dialog);
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const button = $('.actions .btn.primary', form);
+    button.disabled = true;
+    try {
+      if (await onSave(Object.fromEntries(new FormData(form)), form) !== 'keep') dialog.close();
+    } catch (err) { $('.error', form).textContent = err.message; } finally { button.disabled = false; }
+  };
+}
+
+// ---------- barcode scanner ----------
+// A USB or Bluetooth scanner types the code very fast and then presses Enter. Watching the typing speed lets a scan
+// work wherever the cursor is, without the digits landing in a quantity or price field.
+let onScan = null; // set by the screen that is open: (code, textTypedBeforeTheScan) => void
+const burst = { text: '', last: 0, el: null, before: '' };
+document.addEventListener('keydown', (e) => {
+  if (!state.user || e.ctrlKey || e.altKey || e.metaKey) return;
+  if (e.key.length === 1) {
+    if (!burst.text || e.timeStamp - burst.last > 50) Object.assign(burst, { text: '', el: document.activeElement, before: document.activeElement?.value });
+    burst.text += e.key;
+    burst.last = e.timeStamp;
+    return;
+  }
+  if (e.key !== 'Enter' && e.key !== 'Tab') return;
+  const { text, el, before } = burst;
+  const scanned = text.length >= 6 && e.timeStamp - burst.last < 100;
+  burst.text = '';
+  if (!scanned) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  const typed = el && /^(INPUT|TEXTAREA)$/.test(el.tagName) && el.type !== 'checkbox';
+  if (typed) { el.value = before; el.dispatchEvent(new Event('input', { bubbles: true })); }
+  if (dialog.open) {
+    const target = $('[data-scan]', dialog);
+    if (!target) return;
+    const codes = target.value.split(/\s+/).filter(Boolean);
+    if (!codes.includes(text)) target.value = [...codes, text].join('\n');
+    return;
+  }
+  onScan?.(text, typed ? before : '');
+}, true);
+// Some scanners add or drop the leading 0 of a 12-digit code.
+const findByCode = (products, code) => {
+  const key = code.replace(/^0+(?=\d{11,12}$)/, '');
+  return products.find((p) => (p.barcodes || []).some((c) => c === code || c.replace(/^0+(?=\d{11,12}$)/, '') === key));
+};
+let audio;
+function errorSound() {
+  try {
+    audio ??= new AudioContext();
+    const tone = audio.createOscillator();
+    const volume = audio.createGain();
+    volume.gain.value = 0.15;
+    tone.frequency.value = 220;
+    tone.connect(volume).connect(audio.destination);
+    tone.start();
+    tone.stop(audio.currentTime + 0.35);
+  } catch { /* Sound is only an extra; the message on screen is enough. */ }
+}
+
+// A new item for sale, asked for when an unknown barcode is scanned. Calls back with its id.
+async function quickItem(code, onSaved, askStock = true) {
+  const categories = await api('GET', '/categories');
+  const last = sessionStorage.getItem('lastCategory') || 'Pens & Stationery';
+  openForm('New item', h`<label>Barcode<textarea name="barcodes" data-scan rows="1">${code}</textarea></label>
+    <label>Name<input name="name" required maxlength="200"></label>
+    <label>Category<select name="category" required>${options(Object.fromEntries(categories.map((c) => [c.name, c.name])), last)}</select></label>
+    <div class="three"><label>Selling price<input name="price" inputmode="decimal" required></label>
+      <label>Cost price<input name="cost" inputmode="decimal"></label>
+      ${askStock && h`<label>In stock now<input name="stock" inputmode="decimal"></label>`}</div>`, async (v) => {
+    const { id } = await api('POST', '/products', {
+      name: v.name, category: v.category, pricing: 'unit', price: toCents(v.price), cost: toCents(v.cost), own_stock: true,
+      stock: num(v.stock || 0), barcodes: v.barcodes.split(/\s+/).filter(Boolean),
+    });
+    sessionStorage.setItem('lastCategory', v.category);
+    dialog.close();
+    await onSaved(id);
+    return 'keep';
+  }, 'Save item');
+  $('[name=name]', dialog).focus();
+}
+
+// ---------- start, login ----------
+async function start() {
+  const s = await api('GET', '/state');
+  Object.assign(state, { itemDiscount: s.itemDiscount, user: s.user, settings: s.settings, version: s.version, license: s.license || { status: 'active', until: '-', daysLeft: 999 }, support: s.support });
+  document.title = `${s.settings.shop_name} POS`;
+  if (s.user) { if (state.view !== 'pos' && !isAdmin()) state.view = 'pos'; return shell(); }
+  const setup = s.needsSetup;
+  const dateText = new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+  render($('#app'), h`<div class="login"><section class="sheet"><i class="dots c"></i><i class="dots m"></i><i class="dots y"></i>
+      <i class="crop tl"></i><i class="crop tr"></i><i class="crop bl"></i><i class="crop br"></i>
+      <p class="sheet-date">${dateText}</p>
+      <h1 class="plates"><span class="c"></span><span class="m" aria-hidden="true"></span><span class="y" aria-hidden="true"></span></h1>
+      <p class="sheet-contact">${!setup && [s.settings.address, s.settings.phone].filter(Boolean).join(' | ')}</p></section>
+    <section class="entry"><form>
+    <h2>${setup ? 'Set up your shop' : 'Log in'}</h2>
+    ${setup && h`<p class="muted" style="margin:0">This creates the admin login. Keep the password safe.</p>
+      <label>Shop name<input name="shop_name" required maxlength="100"></label>
+      <label>Your name<input name="name" required></label>`}
+    <label>Username<input name="username" required autocomplete="username"></label>
+    <label>Password ${setup && '(at least 6 characters)'}<input name="password" type="password" required
+      minlength="${setup ? 6 : 1}" autocomplete="${setup ? 'new-password' : 'current-password'}"></label>
+    <label class="check"><input type="checkbox" id="show-pass"> Show password</label>
+    <p class="error" role="alert"></p><button class="btn primary big">${setup ? 'Create shop' : 'Log in'}</button>
+    ${!setup && h`<button type="button" class="link" id="forgot">Forgot the admin password?</button>`}</form></section></div>`);
+  printName(setup ? 'Your shop' : s.settings.shop_name);
+  if (setup) $('[name=shop_name]').oninput = (e) => printName(e.target.value.trim() || 'Your shop');
+  if (!setup) $('#forgot').onclick = forgotPassword;
+  $('#show-pass').onchange = (e) => { $('[name=password]').type = e.target.checked ? 'text' : 'password'; };
+  $('.login input').focus();
+  $('.login form').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const done = await api('POST', setup ? '/setup' : '/login', Object.fromEntries(new FormData(e.target)));
+      state.view = 'pos';
+      cart = newCart();
+      await start();
+      if (done.recoveryCode) showRecoveryCode(done.recoveryCode);
+    } catch (err) { $('.login .error').textContent = err.message; }
+  };
+}
+
+function licenseNotice() {
+  const l = state.license;
+  const message = l.status === 'trial' ? `Trial: ${l.daysLeft} day${l.daysLeft === 1 ? '' : 's'} left`
+    : l.status === 'ended' ? 'Trial ended. A license key is needed for new bills.'
+      : l.status === 'expired' ? `Support ended on ${l.until}. Please renew.`
+        : l.daysLeft <= 14 ? `Support ends on ${l.until}. Please renew.` : '';
+  return message && h`<p class="notice">${message}</p>`;
+}
+// The user sees, and can change, everything before it is sent.
+async function showHelp() {
+  const i = await api('GET', '/help');
+  const l = i.license;
+  const details = ['', '---', `Shop: ${state.settings.shop_name}`, `Version: ${i.version}`, `Computer ID: ${i.computerId}`,
+    `License: ${l.status}${l.until ? ` (${l.until})` : ''}`, `Windows: ${i.windows}`, `Backup: ${i.backup}`,
+    `Errors: ${i.errors.length ? `\n${i.errors.join('\n')}` : 'none'}`].join('\n');
+  openDialog('Help', h`<label>What is the problem?<textarea id="h-problem" rows="3"></textarea></label>
+    <label>These details are sent with your message. They do not include customers or bills.<textarea id="h-details" rows="9">${details.trim()}</textarea></label>
+    <div class="actions">${state.support && h`<button class="btn primary" id="h-send">Send on WhatsApp</button>`}<button class="btn" id="h-copy">Copy message</button></div>
+    ${state.support && h`<p class="muted" style="margin:0">Support: +${state.support}. Add a photo of the screen in WhatsApp if you can.</p>`}`);
+  const message = () => `${$('#h-problem').value.trim()}\n\n${$('#h-details').value}`.trim();
+  if (state.support) $('#h-send').onclick = () => window.open(`https://wa.me/${state.support}?text=${encodeURIComponent(message())}`, '_blank', 'noopener');
+  $('#h-copy').onclick = (e) => act(e.target, async () => { await navigator.clipboard.writeText(message()); toast('Copied'); });
+  $('#h-problem').focus();
+}
+
+function showRecoveryCode(code) {
+  openDialog('Write down this recovery code', h`<p class="recovery">${code}</p>
+    <p style="margin:0">If you forget the admin password, this code is the only way to set a new one yourself. Write it on paper and keep it
+      where cashiers cannot see it. It will not be shown again. Any older code has stopped working.</p>
+    <div class="actions"><button class="btn primary" id="code-ok">I have written it down</button></div>`);
+  $('#code-ok').onclick = () => dialog.close();
+}
+function forgotPassword() {
+  openForm('Set a new admin password', h`<label>Admin username<input name="username" required autocomplete="username"></label>
+    <label>Recovery code<input name="code" required autocomplete="off" placeholder="XXXX-XXXX-XXXX-XXXX"></label>
+    <label>New password (at least 6 characters)<input name="password" type="password" required minlength="6" autocomplete="new-password"></label>
+    <p class="muted" style="margin:0">No recovery code? Contact the person who installed this POS${state.support && ` (WhatsApp +${state.support})`}. A cashier's password can be changed by the admin in Settings.</p>`,
+  async (v) => {
+    const r = await api('POST', '/recover', v);
+    showRecoveryCode(r.recoveryCode);
+    toast('Password changed. Log in with the new password.');
+    return 'keep';
+  }, 'Set new password');
+}
+
+// The shop name is set three times, once per ink; where all three overlap it reads as black.
+function printName(name) {
+  const plates = $('.plates');
+  $$('span', plates).forEach((p) => { p.textContent = name; });
+  const longestWord = Math.max(...name.split(/\s+/).map((w) => w.length), 4);
+  const cap = name.length > 40 ? 8 : name.length > 18 ? 12 : 27;
+  plates.style.setProperty('--size', Math.min(cap, 140 / longestWord));
+}
+
+const VIEWS = {
+  pos: ['New bill', viewPos], jobs: ['Jobs', viewJobs], bills: ['Bills', viewBills],
+  customers: ['Customers', viewCustomers], expenses: ['Expenses', viewExpenses], stock: ['Stock', viewStock],
+  receive: ['Receive goods', viewReceive, true],
+  products: ['Products', viewProducts, true], reports: ['Reports', viewReports, true], settings: ['Settings', viewSettings, true],
+};
+function shell() {
+  render($('#app'), h`<div class="shell"><aside class="side"><div class="ink-strip"></div>
+    <div class="shop">${state.settings.shop_name}</div>
+    <nav>${Object.entries(VIEWS).filter(([, v]) => !v[2] || isAdmin())
+    .map(([k, v]) => h`<button data-view="${k}">${v[0]}</button>`)}</nav>
+    <div class="who">${licenseNotice()}<button class="btn small" id="help">Help</button><br>${state.user.name}<br><button class="btn small" id="logout">Log out</button></div></aside><main></main></div>`);
+  $$('[data-view]').forEach((b) => { b.onclick = () => go(b.dataset.view); });
+  $('#help').onclick = (e) => act(e.target, showHelp);
+  $('#logout').onclick = (e) => act(e.target, async () => { await api('POST', '/logout', {}); state.user = null; await start(); });
+  go(state.view);
+}
+function go(view) {
+  state.view = view;
+  onScan = null;
+  $$('[data-view]').forEach((b) => {
+    if (b.dataset.view === view) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  });
+  const main = document.createElement('main');
+  $('main').replaceWith(main);
+  act(null, () => VIEWS[view][1](main));
+}
+const refresh = () => go(state.view);
+
+// ---------- new bill ----------
+const newCart = () => ({
+  items: [], discount: 0, name: '', phone: '', job: false, due: '', notes: '', method: 'cash', received: null, fromQuote: null,
+});
+let cart = newCart();
+let category = 'All';
+
+function autoPrice(item) {
+  if (item.product && !item.manual) item.unit_price = tierPrice(item.product, billableQty(item));
+}
+// Adds without moving the cursor to the quantity, so the next item can be scanned straight away.
+function addScanned(product, count) {
+  if (product.pricing === 'sqft') return addProduct(product);
+  let item = cart.items.find((i) => i.product?.id === product.id && i.description === product.name);
+  if (item) item.qty += count;
+  else {
+    item = { product, description: product.name, pricing: 'unit', qty: count, unit_price: product.price, min_charge: product.min_charge, discount_pct: product.discount_pct || 0 };
+    cart.items.push(item);
+  }
+  autoPrice(item);
+  drawLines();
+  const row = $(`.line[data-i="${cart.items.indexOf(item)}"]`);
+  row.classList.add('fresh');
+  row.scrollIntoView({ block: 'nearest' });
+  $('#find').focus();
+}
+async function billScan(code, before) {
+  const find = $('#find');
+  const times = /^\s*(\d{1,5})\s*\*\s*$/.exec(before || '');
+  const count = times ? Math.max(Number(times[1]), 1) : 1;
+  find.value = '';
+  find.dispatchEvent(new Event('input'));
+  let product = findByCode(state.products, code);
+  if (!product) {
+    // It may have been added on another screen since this one opened.
+    state.products = await api('GET', '/products');
+    product = findByCode(state.products, code);
+  }
+  if (product) return addScanned(product, count);
+  errorSound();
+  if (!isAdmin()) return toast(`Barcode ${code} is not in the system. Ask the admin to add it.`, true);
+  await quickItem(code, async (id) => {
+    state.products = await api('GET', '/products');
+    find.dispatchEvent(new Event('input'));
+    addScanned(state.products.find((p) => p.id === id), count);
+  });
+}
+function addProduct(product) {
+  const same = product.pricing === 'unit' && cart.items.find((i) => i.product?.id === product.id && i.description === product.name);
+  if (same) same.qty += 1;
+  else {
+    cart.items.push({
+      product, description: product.name, pricing: product.pricing, qty: 1, width: 1, height: 1, size_unit: 'ft',
+      unit_price: product.price, min_charge: product.min_charge, discount_pct: product.discount_pct || 0,
+    });
+  }
+  const index = same ? cart.items.indexOf(same) : cart.items.length - 1;
+  autoPrice(cart.items[index]);
+  drawLines();
+  const field = $(`.line[data-i="${index}"] [data-f="${product.pricing === 'sqft' ? 'width' : 'qty'}"]`);
+  field.focus();
+  field.select();
+}
+const subtotal = () => cart.items.reduce((s, i) => s + lineAmount(i), 0);
+const total = () => subtotal() - cart.discount;
+// Until someone types an amount: a counter sale is paid in full, a job has no advance yet.
+const received = () => cart.received ?? (cart.job ? 0 : total());
+
+async function viewPos(main) {
+  const [products, customers, categories] = await Promise.all([api('GET', '/products'), api('GET', '/customers'), api('GET', '/categories')]);
+  Object.assign(state, { products, customers });
+  main.className = 'pos';
+  render(main, h`<section class="catalog"><input id="find" type="search" placeholder="Scan a barcode, or search (F2)" aria-label="Search product">
+      <div class="cats"></div><div class="grid"></div></section>
+    <section class="bill"><div class="bill-head"><h1>${cart.fromQuote ? 'Bill from quotation' : 'New bill'}</h1>
+      <button class="btn small" id="clear">Clear</button></div>
+      <div class="lines"></div>
+      <div class="checkout">
+        <div class="two"><label>Customer name<input id="c-name" list="c-list" value="${cart.name}" autocomplete="off"></label>
+          <label>Phone<input id="c-phone" value="${cart.phone}" inputmode="tel" autocomplete="off"></label></div>
+        <div class="sum" id="c-history"></div>
+        <datalist id="c-list">${customers.map((c) => h`<option value="${c.phone ? `${c.name} | ${c.phone}` : c.name}"></option>`)}</datalist>
+        <label class="check"><input type="checkbox" id="job" ${cart.job ? 'checked' : ''}> Job order (customer collects later)</label>
+        <div class="two" id="job-fields"><label>Due date<input type="date" id="due" min="${isoDate()}" value="${cart.due}"></label>
+          <label>Job notes<input id="notes" value="${cart.notes}"></label></div>
+        <div class="sum"><span>Subtotal</span><span id="subtotal"></span></div>
+        <div class="three"><label>Bill discount<input id="discount" inputmode="decimal" value="${cart.discount ? plain(cart.discount) : ''}" placeholder="0"></label>
+          <label>Paid by<select id="method">${options(METHOD, cart.method)}</select></label>
+          <label><span id="received-label"></span><input id="received" inputmode="decimal"></label></div>
+        <div id="notes-row" role="group" aria-label="Cash received"></div>
+        <div class="total-box"><div class="sum total"><span>Total</span><span id="total"></span></div>
+        <div class="sum" id="change"></div></div>
+        <div class="finish"><button class="btn" id="quote">Quotation</button><button class="btn" id="save-only">Save (F8)</button>
+          <button class="btn primary big" id="save">Save &amp; print (F9)</button></div>
+      </div></section>`);
+
+  const find = $('#find');
+  const SHOWN = 60;
+  const matches = () => {
+    const words = find.value.replace(/^\s*\d+\s*\*/, '').toLowerCase().split(/\s+/).filter(Boolean);
+    return state.products.filter((p) => (category === 'All' || p.category === category || words.length)
+      && words.every((w) => p.name.toLowerCase().includes(w) || (p.barcodes || []).some((c) => c.toLowerCase().includes(w))));
+  };
+  function drawProducts() {
+    const cats = ['All', ...categories.map((c) => c.name)];
+    if (!cats.includes(category)) category = 'All';
+    render($('.cats'), [...cats.map((c) => h`<button data-cat="${c}" aria-pressed="${c === category}">${c}</button>`),
+      isAdmin() && h`<button class="manage" data-manage>Edit categories</button>`]);
+    const found = matches();
+    render($('.grid'), [...found.slice(0, SHOWN).map((p) => h`<button class="product" data-id="${p.id}"><b>${p.name}</b><span>${money(p.price)}${p.pricing === 'sqft' && ' / sq.ft'}${p.discount_pct > 0 && ` (${p.discount_pct}% off)`}</span></button>`),
+    h`<button class="product custom" data-id="custom"><b>Custom item</b><span>Type name and price</span></button>`,
+    found.length > SHOWN && h`<p class="muted more">Showing ${SHOWN} of ${found.length}. Scan or search to find the others.</p>`]);
+  }
+  drawProducts();
+  find.oninput = drawProducts;
+  find.onkeydown = (e) => {
+    if (e.key !== 'Enter' || !find.value.trim()) return;
+    // A code typed by hand, or sent by a slow scanner.
+    const typed = /^(\s*\d+\s*\*)?\s*(\S+)\s*$/.exec(find.value);
+    if (typed && (findByCode(state.products, typed[2]) || /^\d{8,14}$/.test(typed[2]))) { act(null, () => billScan(typed[2], typed[1])); return; }
+    const first = matches()[0];
+    if (first) { find.value = ''; drawProducts(); addProduct(first); }
+  };
+  $('.cats').onclick = (e) => {
+    if (e.target.closest('[data-manage]')) return act(null, manageCategories);
+    const b = e.target.closest('[data-cat]'); if (b) { category = b.dataset.cat; find.value = ''; drawProducts(); }
+  };
+  $('.grid').onclick = (e) => {
+    const b = e.target.closest('[data-id]');
+    if (!b) return;
+    if (b.dataset.id !== 'custom') return addProduct(state.products.find((p) => p.id === Number(b.dataset.id)));
+    cart.items.push({ product: null, description: '', pricing: 'unit', qty: 1, unit_price: 0, min_charge: 0, manual: true });
+    drawLines();
+    $('.line:last-child [data-f=description]').focus();
+  };
+
+  const lines = $('.lines');
+  lines.oninput = (e) => {
+    const f = e.target.dataset.f;
+    const item = cart.items[e.target.closest('.line').dataset.i];
+    if (f === 'description' || f === 'size_unit') item[f] = e.target.value;
+    else if (f === 'discount') {
+      const value = e.target.value.trim();
+      item.discount_pct = value.endsWith('%') ? num(value.slice(0, -1)) : 0;
+      item.discount = value.endsWith('%') ? 0 : toCents(value);
+    } else if (f === 'unit_price') { item.unit_price = toCents(e.target.value); item.manual = true; } else item[f] = num(e.target.value);
+    autoPrice(item);
+    drawTotals(e.target);
+  };
+  lines.onclick = (e) => {
+    const b = e.target.closest('[data-remove]');
+    if (b) { cart.items.splice(b.closest('.line').dataset.i, 1); drawLines(); return; }
+    const change = e.target.closest('[data-step], [data-tier]');
+    if (!change) return;
+    const el = change.closest('.line');
+    const item = cart.items[el.dataset.i];
+    item.qty = change.dataset.tier ? Number(change.dataset.tier) : Math.max(1, (item.qty || 0) + Number(change.dataset.step));
+    $('[data-f=qty]', el).value = item.qty;
+    autoPrice(item);
+    drawTotals();
+  };
+
+  $('#c-name').oninput = (e) => {
+    const known = customers.find((c) => c.phone && `${c.name} | ${c.phone}` === e.target.value);
+    if (known) { e.target.value = known.name; $('#c-phone').value = known.phone; cart.phone = known.phone; }
+    cart.name = e.target.value;
+    drawHistory();
+  };
+  // Shows a returning customer's bills and balance as soon as the phone number is known.
+  const samePhone = () => {
+    const key = phoneKey(cart.phone);
+    return key.length === 9 ? customers.filter((c) => phoneKey(c.phone) === key) : [];
+  };
+  function drawHistory() {
+    const found = samePhone();
+    const bills = found.reduce((s, c) => s + c.bills, 0);
+    const balance = found.reduce((s, c) => s + c.balance, 0);
+    render($('#c-history'), bills > 0 && h`<span><b>${found.map((c) => c.name).join(', ')}</b>: ${bills} old bill${bills > 1 && 's'}
+      ${balance > 0 && h`, <span class="owe">owes ${amount(balance)}</span>`}</span><button class="link" id="c-bills">Show bills</button>`);
+    if (bills > 0) $('#c-bills').onclick = (e) => act(e.target, () => showPhoneBills(cart.phone));
+  }
+  $('#c-phone').oninput = (e) => {
+    cart.phone = e.target.value;
+    const found = samePhone();
+    if (found.length && !cart.name.trim()) { cart.name = found[0].name; $('#c-name').value = cart.name; }
+    drawHistory();
+  };
+  drawHistory();
+  $('#due').oninput = (e) => { cart.due = e.target.value; };
+  $('#notes').oninput = (e) => { cart.notes = e.target.value; };
+  $('#job').onchange = (e) => { cart.job = e.target.checked; cart.received = null; drawTotals(); };
+  $('#method').onchange = (e) => { cart.method = e.target.value; drawTotals(); };
+  $('#discount').oninput = (e) => { cart.discount = toCents(e.target.value); drawTotals(); };
+  $('#received').oninput = (e) => { cart.received = e.target.value.trim() === '' ? 0 : toCents(e.target.value); drawTotals(e.target); };
+  $('#notes-row').onclick = (e) => {
+    const b = e.target.closest('[data-note]');
+    if (b) { cart.received = Number(b.dataset.note); drawTotals(); }
+  };
+  $('#clear').onclick = () => { if (!cart.items.length || confirm('Clear this bill?')) { cart = newCart(); refresh(); } };
+  $('#save').onclick = (e) => act(e.target, () => saveBill('sale'));
+  $('#save-only').onclick = (e) => act(e.target, () => saveBill('sale', false));
+  $('#quote').onclick = (e) => act(e.target, () => saveBill('quote'));
+  drawLines();
+  onScan = (code, before) => act(null, () => billScan(code, before));
+  find.focus();
+}
+
+const discountText = (i) => (i.discount_pct ? `${i.discount_pct}%` : i.discount ? plain(i.discount) : '');
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+// Amounts a customer is likely to hand over: the total rounded up to the next notes.
+const cashNotes = (t) => [...new Set([t, ...[100, 500, 1000, 5000].map((n) => Math.ceil(t / (n * 100)) * n * 100)])].sort((a, b) => a - b).slice(0, 5);
+// The banner drawn to scale, so a swapped width and height is easy to notice.
+function sizePreview(i) {
+  if (!(i.width > 0 && i.height > 0)) return '';
+  const scale = Math.min(64 / i.width, 34 / i.height);
+  const [w, t] = [Math.max(i.width * scale, 2), Math.max(i.height * scale, 2)];
+  return h`<svg class="size" width="${w + 2}" height="${t + 2}" role="img" aria-label="Shape preview"><rect x="1" y="1" width="${w}" height="${t}"/></svg>`;
+}
+function bulkHint(i) {
+  if (!i.product || i.manual) return '';
+  const next = i.product.tiers.find((t) => t.min_qty > i.qty && t.price < i.unit_price);
+  return next ? h`<button class="hint" data-tier="${next.min_qty}">${qtyText(next.min_qty)} or more: ${amount(next.price)} each</button>` : '';
+}
+function drawLines() {
+  render($('.lines'), cart.items.length ? cart.items.map((i, n) => h`<div class="line" data-i="${n}">
+    <div class="line-top"><input data-f="description" value="${i.description}" placeholder="Item name" aria-label="Item name"><span class="amt"></span>
+      <button class="x" data-remove aria-label="Remove item">×</button></div>
+    <div class="line-row">${i.pricing === 'sqft' && h`<input data-f="width" inputmode="decimal" value="${i.width}" aria-label="Width"> ×
+      <input data-f="height" inputmode="decimal" value="${i.height}" aria-label="Height">
+      <select data-f="size_unit" aria-label="Size unit">${options({ ft: 'ft', in: 'in' }, i.size_unit)}</select>`}
+      ${i.pricing === 'sqft' ? h`<span class="muted">Qty</span><input data-f="qty" inputmode="decimal" value="${i.qty}" aria-label="Quantity">`
+    : h`<span class="stepper"><button data-step="-1" aria-label="One less">−</button><input data-f="qty" inputmode="decimal" value="${i.qty}" aria-label="Quantity"><button data-step="1" aria-label="One more">+</button></span>`}
+      <span class="muted">@</span><input class="price" data-f="unit_price" inputmode="decimal" value="${plain(i.unit_price)}" aria-label="Price">
+      ${state.itemDiscount && h`<label class="disc">Disc.<input data-f="discount" value="${discountText(i)}" placeholder="0" title="10% or an amount for the whole line" aria-label="Discount, as 10% or an amount"></label>`}
+      </div><div class="muted info"></div></div>`)
+    : h`<p class="empty">Choose a product to start the bill.</p>`);
+  drawTotals();
+}
+// Updates numbers in place, leaving the field being typed in alone.
+function drawTotals(editing) {
+  for (const el of $$('.line')) {
+    const i = cart.items[el.dataset.i];
+    const price = $('[data-f=unit_price]', el);
+    if (price !== editing && !i.manual) price.value = plain(i.unit_price);
+    $('.amt', el).textContent = amount(lineAmount(i) || 0);
+    const off = lineDiscount(i);
+    const min = i.min_charge && lineAmount(i) + off === i.min_charge ? `, minimum charge ${amount(i.min_charge)}` : '';
+    render($('.info', el), i.pricing === 'sqft' ? h`${sizePreview(i)}<span>${qtyText(billableQty(i) || 0)} sq.ft${min}</span>${off > 0 && h`<span class="tag ok">Discount ${amount(off)}</span>`}` : h`${off > 0 && h`<span class="tag ok">Discount ${amount(off)}</span>`}${bulkHint(i)}${i.product?.own_stock ? i.qty > i.product.stock && h`<span class="tag low">Only ${qtyText(Math.max(i.product.stock, 0))} in stock</span>` : ''}`);
+  }
+  const due = total() - received();
+  $('#subtotal').textContent = amount(subtotal() || 0);
+  const totalText = money(total() || 0);
+  if ($('#total').textContent && $('#total').textContent !== totalText && !calm.matches) {
+    $('#total').animate([{ transform: 'translateY(-6px)', opacity: 0.3 }, { transform: 'none', opacity: 1 }], { duration: 180, easing: 'ease-out' });
+  }
+  $('#total').textContent = totalText;
+  render($('#notes-row'), cart.method === 'cash' && !cart.job && total() > 0 && cashNotes(total()).map((n) =>
+    h`<button data-note="${n}" aria-pressed="${received() === n}">${n === total() ? 'Exact' : (n / 100).toLocaleString('en-US')}</button>`));
+  $('#job-fields').hidden = !cart.job;
+  $('#received-label').textContent = cart.job ? 'Advance' : 'Received';
+  if ($('#received') !== editing) $('#received').value = plain(received() || 0);
+  render($('#change'), due > 0 ? h`<span class="owe">Balance to pay</span><span class="owe">${amount(due)}</span>`
+    : due < 0 ? h`<b>Change to give</b><b>${amount(-due)}</b>` : '');
+}
+
+async function saveBill(kind, print = true) {
+  if (!cart.items.length) throw new Error('Add at least one item');
+  const t = total();
+  const got = received();
+  if (Number.isNaN(t) || Number.isNaN(got)) throw new Error('One of the numbers is not valid');
+  if (kind === 'sale' && got > t && cart.method !== 'cash') throw new Error('Card or bank payment is more than the total');
+  const bill = await api('POST', '/invoices', {
+    kind, discount: cart.discount, job: cart.job, due_date: cart.due || null, notes: cart.notes,
+    customer: cart.name.trim() || cart.phone.trim() ? { name: cart.name.trim() || cart.phone, phone: cart.phone } : null,
+    payment: kind === 'sale' ? { amount: Math.min(got, t), method: cart.method } : null,
+    from_quote: kind === 'sale' ? cart.fromQuote : null,
+    items: cart.items.map((i) => ({
+      product_id: i.product?.id, description: i.description, qty: i.qty, unit_price: i.unit_price, discount_pct: i.discount_pct || 0, discount: i.discount_pct ? 0 : i.discount || 0,
+      ...(i.pricing === 'sqft' && { width: i.width, height: i.height, size_unit: i.size_unit }),
+    })),
+  });
+  cart = newCart();
+  refresh();
+  toast(`${bill.number} saved${got > t && kind === 'sale' ? `. Change to give: ${money(got - t)}` : ''}`);
+  if (print) printBill(bill);
+}
+// Loads an old bill or quotation into the New bill screen.
+async function copyToCart(bill) {
+  if (cart.items.length && !confirm('Replace the bill you are working on?')) return;
+  const products = await api('GET', '/products');
+  cart = {
+    ...newCart(), discount: bill.discount, name: bill.customer_name || '', phone: bill.customer_phone || '', notes: bill.notes,
+    fromQuote: bill.kind === 'quote' && !bill.converted_to ? bill.id : null,
+    items: bill.items.map((i) => {
+      const product = products.find((p) => p.id === i.product_id && p.pricing === i.pricing) || null;
+      const item = {
+        product, description: i.description, pricing: i.pricing, qty: i.qty, unit_price: i.unit_price, manual: true,
+        min_charge: product?.min_charge || 0, width: i.width, height: i.height, size_unit: i.size_unit,
+        discount_pct: i.discount_pct, discount: i.discount,
+      };
+      // A removed size-priced product becomes a plain line with the same total.
+      if (!product && i.pricing === 'sqft') Object.assign(item, { pricing: 'unit', qty: 1, unit_price: i.amount, discount_pct: 0, discount: 0, description: `${i.description} ${sizeText(i)}` });
+      return item;
+    }),
+  };
+  dialog.close();
+  go('pos');
+}
+
+// ---------- printing ----------
+const sizeText = (i) => (i.pricing === 'sqft' ? `${qtyText(i.width)} × ${qtyText(i.height)} ${i.size_unit}` : '');
+
+function printBill(b, ticket = false) {
+  const s = state.settings;
+  const title = ticket ? 'JOB TICKET' : b.kind === 'quote' ? 'QUOTATION' : b.voided ? 'CANCELLED BILL' : 'BILL';
+  const el = $('#print');
+  el.className = s.paper === 'A4' ? 'pA4' : 'p80';
+  render(el, h`<div class="center"><h1>${s.shop_name}</h1>${!ticket && h`<div class="pre">${s.address}</div><div>${s.phone}</div>`}
+    <p><b>${title}</b></p></div>
+    <div class="sum"><b>${b.number}</b><span>${b.created_at.slice(0, 16)}</span></div>
+    ${b.customer_name && h`<div>Customer: ${b.customer_name} ${b.customer_phone}</div>`}
+    ${b.due_date && h`<div><b>Due date: ${b.due_date}</b></div>`}
+    ${b.notes && h`<div>Notes: ${b.notes}</div>`}
+    <table><thead><tr><th>Item</th><th class="n">Qty</th>${!ticket && h`<th class="n">Amount</th>`}</tr></thead>
+    <tbody>${b.items.map((i) => h`<tr><td>${i.description}<div class="muted">${sizeText(i)}
+      ${!ticket && ` @ ${amount(i.unit_price)}${i.pricing === 'sqft' ? ' / sq.ft' : ''}`}</div>
+      ${!ticket && i.discount > 0 && h`<div class="muted">Discount ${i.discount_pct > 0 && `${i.discount_pct}% `}-${amount(i.discount)}</div>`}</td>
+      <td class="n">${qtyText(i.qty)}</td>${!ticket && h`<td class="n">${amount(i.amount)}</td>`}</tr>`)}</tbody></table>
+    ${!ticket && h`<hr><div class="totals">
+      ${b.discount > 0 && h`<div class="sum"><span>Subtotal</span><span>${amount(b.subtotal)}</span></div>
+        <div class="sum"><span>Discount</span><span>-${amount(b.discount)}</span></div>`}
+      <div class="sum total"><span>Total</span><span>${money(b.total)}</span></div>
+      ${b.kind === 'sale' && !b.voided && h`${b.payments.length > 1 && b.payments.map((p, n) => h`<div class="sum"><span>${n ? 'Payment' : 'First payment'} ${p.created_at.slice(0, 10)}</span><span>${amount(p.amount)}</span></div>`)}
+        <div class="sum"><span>${b.payments.length > 1 ? 'Total paid' : 'Paid'}</span><span>${amount(b.paid)}</span></div>
+        ${b.balance > 0 && h`<div class="sum"><b>Balance</b><b>${amount(b.balance)}</b></div>`}`}</div>
+      <hr><p class="center pre">${s.footer}</p>`}`);
+  const height = Math.ceil(el.offsetHeight * 25.4 / 96) + 4;
+  $('#page-size').textContent = s.paper === 'A4' ? '@page { size: A4; margin: 14mm; }' : `@page { size: 80mm ${Math.max(height, 81)}mm; margin: 0; }`;
+  window.print();
+}
+
+// ---------- bill details ----------
+function whatsappLink(b) {
+  let phone = (b.customer_phone || '').replace(/\D/g, '');
+  if (/^0\d{9}$/.test(phone)) phone = `94${phone.slice(1)}`;
+  if (phone.length < 10) return null;
+  const message = b.kind === 'quote' ? `quotation ${b.number}: ${money(b.total)}.`
+    : b.status === 'ready' ? `your order ${b.number} is ready to collect.${b.balance > 0 ? ` Balance: ${money(b.balance)}.` : ''}`
+      : `bill ${b.number}: total ${money(b.total)}, balance ${money(b.balance)}.`;
+  return `https://wa.me/${phone}?text=${encodeURIComponent(`Hello ${b.customer_name}, ${message} - ${state.settings.shop_name}`)}`;
+}
+const billTag = (b) => (b.voided ? h`<span class="tag void">Cancelled</span>`
+  : b.kind === 'quote' ? h`<span class="tag ${b.converted_to ? 'ok' : ''}">${b.converted_to ? 'Billed' : 'Open'}</span>`
+    : h`<span class="tag ${b.status}">${STATUS[b.status]}</span>`);
+
+async function showBill(id) {
+  const b = await api('GET', `/invoices/${id}`);
+  const sale = b.kind === 'sale' && !b.voided;
+  const wa = !b.voided && whatsappLink(b);
+  openDialog(b.number, h`<div>${billTag(b)} <span class="muted">${b.created_at.slice(0, 16)}, by ${b.user_name}</span>
+      ${b.customer_name && h`<div><b>${b.customer_name}</b> ${b.customer_phone}</div>`}
+      ${b.due_date && h`<div>Due date: ${b.due_date}</div>`}${b.notes && h`<div>Notes: ${b.notes}</div>`}
+      ${!!b.voided && h`<div class="owe">Cancelled: ${b.void_reason}</div>`}</div>
+    <div class="table-wrap" style="margin:0"><table><thead><tr><th>Item</th><th class="n">Qty</th><th class="n">Price</th><th class="n">Amount</th></tr></thead>
+      <tbody>${b.items.map((i) => h`<tr><td>${i.description}<div class="muted">${sizeText(i)}${i.discount > 0 && ` Discount ${i.discount_pct > 0 ? `${i.discount_pct}% ` : ''}-${amount(i.discount)}`}</div></td><td class="n">${qtyText(i.qty)}</td>
+        <td class="n">${amount(i.unit_price)}</td><td class="n">${amount(i.amount)}</td></tr>`)}</tbody></table></div>
+    <div>${b.discount > 0 && h`<div class="sum"><span>Discount</span><span>-${amount(b.discount)}</span></div>`}
+      <div class="sum total"><span>Total</span><span>${money(b.total)}</span></div>
+      ${b.payments.map((p) => h`<div class="sum muted"><span>${p.created_at.slice(0, 16)} ${METHOD[p.method]}${p.amount < 0 && ' (returned)'}</span><span>${amount(p.amount)}</span></div>`)}
+      ${b.balance > 0 && h`<div class="sum owe"><span>Balance to pay</span><span>${money(b.balance)}</span></div>`}</div>
+    ${b.balance > 0 && h`<form class="three" id="pay" style="align-items:end"><label>Payment<input name="amount" inputmode="decimal" value="${plain(b.balance)}"></label>
+      <label>Paid by<select name="method">${options(METHOD)}</select></label><button class="btn primary">Receive payment</button></form>`}
+    ${sale && h`<label>Job status<select id="status">${options(STATUS, b.status)}</select></label>`}
+    <div class="actions">${sale && b.status !== 'delivered' && h`<button class="btn primary" id="deliver">Deliver order</button>
+        <button class="btn" id="charge">Add extra charge</button>`}
+      <button class="btn" id="p-bill">Print</button>
+      ${sale && h`<button class="btn" id="p-ticket">Print job ticket</button>`}
+      ${wa && h`<a class="btn" style="text-decoration:none;color:inherit" href="${wa}" target="_blank" rel="noopener">WhatsApp</a>`}
+      <button class="btn" id="copy">${b.kind === 'quote' && !b.converted_to ? 'Make bill' : 'Copy to new bill'}</button>
+      ${sale && isAdmin() && h`<button class="btn danger" id="void">Cancel bill</button>`}</div>`);
+  const done = async (message) => { toast(message); if (state.view !== 'pos') refresh(); await showBill(id); };
+  $('#p-bill').onclick = () => printBill(b);
+  if ($('#charge')) $('#charge').onclick = () => addCharge(b, showBill);
+  if ($('#deliver')) $('#deliver').onclick = (e) => act(e.target, () => deliverOrder(id));
+  if (sale) $('#p-ticket').onclick = () => printBill(b, true);
+  $('#copy').onclick = (e) => act(e.target, () => copyToCart(b));
+  if ($('#pay')) {
+    $('#pay').onsubmit = (e) => {
+      e.preventDefault();
+      const f = new FormData(e.target);
+      act($('button', e.target), async () => {
+        await api('POST', `/invoices/${id}/payments`, { amount: toCents(f.get('amount')), method: f.get('method') });
+        await done('Payment saved');
+      });
+    };
+  }
+  if (sale) {
+    $('#status').onchange = (e) => act(null, async () => {
+      if (e.target.value === 'delivered') return deliverOrder(id);
+      await api('POST', `/invoices/${id}/status`, { status: e.target.value });
+      await done('Status changed');
+    });
+  }
+  if ($('#void')) {
+    $('#void').onclick = () => openForm(`Cancel ${b.number}`, h`<p style="margin:0">Stock goes back.
+      ${b.paid > 0 && `Return ${money(b.paid)} to the customer.`} This cannot be undone.</p>
+      <label>Reason<input name="reason" required></label>`, async (v) => {
+      await api('POST', `/invoices/${id}/void`, v);
+      await done(`${b.number} cancelled`);
+      return 'keep';
+    }, 'Cancel this bill');
+  }
+}
+// Adds a line to an order that is not delivered yet, then returns to the screen it was opened from.
+function addCharge(b, back) {
+  openForm(`Extra charge on ${b.number}`, h`<label>What is it for<input name="description" required maxlength="300" placeholder="Extra design work, lamination"></label>
+    <label>Amount<input name="amount" inputmode="decimal" required></label>
+    <p class="muted" style="margin:0">Total now: ${money(b.total)}. Balance now: ${money(b.balance)}.</p>`, async (v) => {
+    await api('POST', `/invoices/${b.id}/charge`, { description: v.description, amount: toCents(v.amount) });
+    if (state.view !== 'pos') refresh();
+    toast('Extra charge added');
+    await back(b.id);
+    return 'keep';
+  }, 'Add to bill');
+}
+// Last step of an order: collect the balance, mark it delivered and print the final bill.
+async function deliverOrder(id) {
+  const b = await api('GET', `/invoices/${id}`);
+  openForm(`Deliver ${b.number}`, h`<div><b>${b.customer_name}</b> ${b.customer_phone}
+      <div class="muted">${b.items.map((i) => `${i.description} ${sizeText(i)} × ${qtyText(i.qty)}`).join(', ')}</div></div>
+    <div><div class="sum"><span>Order total</span><span>${amount(b.total)}</span></div>
+      <div class="sum"><span>Already paid</span><span>${amount(b.paid)}</span></div>
+      <div class="sum total"><span>Balance to collect</span><span>${money(b.balance)}</span></div></div>
+    ${b.balance > 0 && h`<div class="two"><label>Received now<input name="got" inputmode="decimal" value="${plain(b.balance)}"></label>
+      <label>Paid by<select name="method">${options(METHOD)}</select></label></div><div class="sum" id="d-change"></div>`}
+    <div><button type="button" class="btn small" id="d-charge">Add extra charge</button></div>
+    <label class="check"><input type="checkbox" name="print" checked> Print final bill</label>`, async (v) => {
+    const got = b.balance > 0 ? toCents(v.got) : 0;
+    if (!(got >= 0)) throw new Error('Received amount is not a valid number');
+    if (got > b.balance && v.method !== 'cash') throw new Error('Card or bank payment is more than the balance');
+    const done = await api('POST', `/invoices/${id}/deliver`, { amount: Math.min(got, b.balance), method: v.method });
+    dialog.close();
+    if (state.view !== 'pos') refresh();
+    toast(`${b.number} delivered${got > b.balance ? `. Change to give: ${money(got - b.balance)}` : done.balance > 0 ? `. ${money(done.balance)} still to pay` : ''}`);
+    if (v.print) printBill(done);
+  }, b.balance > 0 ? 'Take payment and deliver' : 'Deliver');
+  $('#d-charge').onclick = () => addCharge(b, deliverOrder);
+  const got = $('[name=got]', dialog);
+  if (!got) return;
+  got.oninput = () => {
+    const left = b.balance - toCents(got.value);
+    render($('#d-change'), left > 0 ? h`<span class="owe">Customer will still owe</span><span class="owe">${amount(left)}</span>`
+      : left < 0 ? h`<b>Change to give</b><b>${amount(-left)}</b>` : '');
+  };
+  got.select();
+}
+function bindBills(root) {
+  $$('[data-bill]', root).forEach((el) => {
+    el.onclick = (e) => { if (!e.target.closest('select')) act(null, () => showBill(el.dataset.bill)); };
+  });
+}
+const billTable = (rows, emptyText) => (rows.length ? h`<div class="table-wrap" style="margin:0"><table><thead><tr><th>Number</th><th>Date</th><th>Customer</th><th>Items</th>
+  <th>Status</th><th class="n">Total</th><th class="n">Balance</th></tr></thead><tbody>${rows.map((b) => h`<tr class="click" data-bill="${b.id}">
+  <td><button class="link">${b.number}</button></td><td>${b.created_at.slice(0, 10)}</td>
+  <td>${b.customer_name || '-'}<div class="muted">${b.customer_phone}</div></td><td>${b.summary}</td><td>${billTag(b)}</td>
+  <td class="n">${amount(b.total)}</td><td class="n ${b.balance > 0 ? 'owe' : ''}">${b.balance > 0 ? amount(b.balance) : '-'}</td></tr>`)}</tbody></table></div>`
+  : h`<div class="card empty">${emptyText}</div>`);
+
+const billSummary = (rows) => {
+  const valid = rows.filter((b) => !b.voided);
+  const sum = (key) => valid.reduce((s, b) => s + b[key], 0);
+  return h`<div class="sum"><span><b>${rows.length}</b> bill${rows.length !== 1 && 's'}, total <b>${amount(sum('total'))}</b></span>
+    <span class="${sum('balance') > 0 ? 'owe' : ''}">Balance ${amount(sum('balance'))}</span></div>`;
+};
+async function showPhoneBills(phone) {
+  const rows = await api('GET', `/invoices?${new URLSearchParams({ q: phone })}`);
+  openDialog(`Bills for ${phone}`, h`${billSummary(rows)}${billTable(rows, 'No bills found.')}`);
+  bindBills(dialog);
+}
+
+// ---------- jobs ----------
+async function viewJobs(main) {
+  const jobs = await api('GET', '/invoices?jobs=1');
+  const today = isoDate();
+  render(main, h`<div class="head"><h1>Jobs</h1><span class="muted">Drag a job to the next column when its work moves on.</span></div><div class="board">${['pending', 'designing', 'printing', 'ready'].map((s) => {
+    const list = jobs.filter((j) => j.status === s);
+    return h`<section class="col" data-col="${s}"><h2><span>${STATUS[s]}</span><span>${list.length}</span></h2>${list.map((j) => h`<div class="job" draggable="true" data-card="${j.id}">
+      <div class="row"><button class="link" data-bill="${j.id}">${j.number}</button>
+        ${j.due_date && h`<span class="tag ${j.due_date < today && s !== 'ready' ? 'late' : j.due_date === today ? 'low' : ''}">${j.due_date === today ? 'Due today' : `Due ${j.due_date}`}</span>`}</div>
+      <b>${j.customer_name}</b><p>${j.summary}${j.notes && h`<br><span class="muted">${j.notes}</span>`}</p>
+      ${j.balance > 0 && h`<p class="owe">Balance ${amount(j.balance)}</p>`}
+      <select data-job="${j.id}" aria-label="Status of ${j.number}">${options(STATUS, s)}</select>
+      <button class="btn ${s === 'ready' ? 'primary' : ''}" style="width:100%;margin-top:8px" data-deliver="${j.id}">Deliver</button></div>`)}</section>`;
+  })}</div>`);
+  bindBills(main);
+  let dragged = null;
+  $$('[data-card]', main).forEach((card) => {
+    card.ondragstart = (e) => { dragged = card; e.dataTransfer.setData('text/plain', card.dataset.card); e.dataTransfer.effectAllowed = 'move'; card.classList.add('dragging'); };
+    card.ondragend = () => { dragged = null; card.classList.remove('dragging'); $$('.col', main).forEach((c) => c.classList.remove('over')); };
+  });
+  $$('[data-col]', main).forEach((col) => {
+    col.ondragover = (e) => { if (dragged) { e.preventDefault(); col.classList.add('over'); } };
+    col.ondragleave = (e) => { if (!col.contains(e.relatedTarget)) col.classList.remove('over'); };
+    col.ondrop = (e) => {
+      e.preventDefault();
+      const card = dragged;
+      if (!card || card.closest('[data-col]') === col) return;
+      act(null, async () => { await api('POST', `/invoices/${card.dataset.card}/status`, { status: col.dataset.col }); refresh(); });
+    };
+  });
+  $$('[data-deliver]', main).forEach((b) => { b.onclick = () => act(b, () => deliverOrder(b.dataset.deliver)); });
+  $$('[data-job]', main).forEach((sel) => {
+    sel.onchange = () => act(null, async () => {
+      const job = jobs.find((j) => j.id === Number(sel.dataset.job));
+      if (sel.value === 'delivered') { sel.value = job.status; await deliverOrder(job.id); return; }
+      await api('POST', `/invoices/${job.id}/status`, { status: sel.value });
+      refresh();
+    });
+  });
+}
+
+// ---------- bills ----------
+const billFilter = { show: 'all', q: '' };
+async function viewBills(main) {
+  render(main, h`<div class="head"><h1>Bills</h1><input type="search" id="q" placeholder="Number, name or phone" value="${billFilter.q}" aria-label="Search bills">
+    <select id="show" aria-label="Show">${options({ all: 'All bills', unpaid: 'With balance', quote: 'Quotations' }, billFilter.show)}</select></div><div id="list"></div>`);
+  let latest = 0;
+  const load = async () => {
+    const mine = ++latest;
+    const p = new URLSearchParams({ q: billFilter.q });
+    if (billFilter.show === 'unpaid') p.set('unpaid', 1);
+    if (billFilter.show === 'quote') p.set('kind', 'quote');
+    const rows = await api('GET', `/invoices?${p}`);
+    if (mine !== latest) return;
+    render($('#list', main), h`${billFilter.q.trim() && billFilter.show !== 'quote' && rows.length > 0 && h`<div class="card">${billSummary(rows)}</div>`}${billTable(rows, 'No bills found.')}`);
+    bindBills(main);
+  };
+  let timer;
+  $('#q', main).oninput = (e) => { billFilter.q = e.target.value; clearTimeout(timer); timer = setTimeout(() => act(null, load), 250); };
+  $('#show', main).onchange = (e) => { billFilter.show = e.target.value; act(null, load); };
+  await load();
+}
+
+// ---------- customers ----------
+async function viewCustomers(main) {
+  const rows = await api('GET', '/customers');
+  render(main, h`<div class="head"><h1>Customers</h1><input type="search" id="q" placeholder="Name or phone" aria-label="Search customers"><button class="btn primary" id="add">Add customer</button></div>
+    ${rows.length ? h`<div class="table-wrap"><table><thead><tr><th>Name</th><th>Phone</th><th>Address</th><th class="n">Bills</th><th class="n">Balance</th><th></th></tr></thead>
+    <tbody>${rows.map((c) => h`<tr data-text="${`${c.name} ${c.phone}`.toLowerCase()}"><td><button class="link" data-open="${c.id}">${c.name}</button></td><td>${c.phone}</td><td>${c.address}</td>
+      <td class="n">${c.bills}</td><td class="n ${c.balance > 0 ? 'owe' : ''}">${amount(c.balance)}</td>
+      <td class="n"><button class="btn small" data-edit="${c.id}">Edit</button></td></tr>`)}</tbody></table></div>`
+    : h`<div class="card empty">No customers yet. They are added when you type a name on a bill.</div>`}`);
+  const form = (c = {}) => openForm(c.id ? 'Edit customer' : 'Add customer', h`<label>Name<input name="name" required value="${c.name}"></label>
+    <label>Phone<input name="phone" value="${c.phone}"></label><label>Address<input name="address" value="${c.address}"></label>`,
+  async (v) => { await api('POST', '/customers', { ...v, id: c.id }); refresh(); });
+  const find = (id) => rows.find((c) => c.id === Number(id));
+  $('#add', main).onclick = () => form();
+  $('#q', main).oninput = (e) => $$('tbody tr', main).forEach((r) => { r.hidden = !r.dataset.text.includes(e.target.value.trim().toLowerCase()); });
+  $$('[data-edit]', main).forEach((b) => { b.onclick = () => form(find(b.dataset.edit)); });
+  $$('[data-open]', main).forEach((b) => {
+    b.onclick = () => act(b, async () => {
+      const bills = await api('GET', `/invoices?customer=${b.dataset.open}`);
+      openDialog(find(b.dataset.open).name, billTable(bills, 'No bills yet.'));
+      bindBills(dialog);
+    });
+  });
+}
+
+// ---------- expenses ----------
+const monthStart = () => `${isoDate().slice(0, 8)}01`;
+const rangeFields = (r) => h`<label>From<input type="date" id="from" value="${r.from}"></label><label>To<input type="date" id="to" value="${r.to}"></label>`;
+function bindRange(main, r) {
+  for (const k of ['from', 'to']) $(`#${k}`, main).onchange = (e) => { if (e.target.value) { r[k] = e.target.value; refresh(); } };
+}
+const expenseRange = { from: monthStart(), to: isoDate() };
+async function viewExpenses(main) {
+  const rows = await api('GET', `/expenses?${new URLSearchParams(expenseRange)}`);
+  render(main, h`<div class="head"><h1>Expenses</h1>${rangeFields(expenseRange)}<button class="btn primary" id="add">Add expense</button></div>
+    ${rows.length ? h`<div class="table-wrap"><table><thead><tr><th>Date</th><th>Description</th><th>Paid by</th><th>Added by</th><th class="n">Amount</th>${isAdmin() && h`<th></th>`}</tr></thead>
+    <tbody>${rows.map((e) => h`<tr><td>${e.created_at.slice(0, 16)}</td><td>${e.description}</td><td>${METHOD[e.method]}</td><td>${e.user_name}</td><td class="n">${amount(e.amount)}</td>
+      ${isAdmin() && h`<td class="n"><button class="btn small danger" data-del="${e.id}">Delete</button></td>`}</tr>`)}
+      <tr><td colspan="4"><b>Total</b></td><td class="n"><b>${amount(rows.reduce((s, e) => s + e.amount, 0))}</b></td>${isAdmin() && h`<td></td>`}</tr></tbody></table></div>`
+    : h`<div class="card empty">No expenses in these dates.</div>`}`);
+  bindRange(main, expenseRange);
+  $('#add', main).onclick = () => openForm('Add expense', h`<label>Description<input name="description" required placeholder="Ink, electricity, transport"></label>
+    <div class="two"><label>Amount<input name="amount" inputmode="decimal" required></label><label>Paid by<select name="method">${options(METHOD)}</select></label></div>`,
+  async (v) => { await api('POST', '/expenses', { ...v, amount: toCents(v.amount) }); refresh(); });
+  $$('[data-del]', main).forEach((b) => {
+    b.onclick = () => { if (confirm('Delete this expense?')) act(b, async () => { await api('DELETE', `/expenses/${b.dataset.del}`); refresh(); }); };
+  });
+}
+
+// ---------- stock ----------
+const stockFilter = { q: '', low: false };
+async function viewStock(main) {
+  const [rows, products] = await Promise.all([api('GET', '/materials'), api('GET', '/products')]);
+  render(main, h`<div class="head"><h1>Stock</h1><input type="search" id="q" placeholder="Scan or search" value="${stockFilter.q}" aria-label="Search stock">
+      <label class="check"><input type="checkbox" id="low" ${stockFilter.low ? 'checked' : ''}> Low stock only</label>
+      ${isAdmin() && h`<button class="btn" id="receive">Receive goods</button><button class="btn primary" id="add">Add material</button>`}</div>
+    <div id="list"></div>`);
+  const draw = () => {
+    const words = stockFilter.q.toLowerCase().split(/\s+/).filter(Boolean);
+    const found = rows.filter((m) => (!stockFilter.low || m.qty <= m.low_level) && words.every((w) => m.name.toLowerCase().includes(w)));
+    render($('#list', main), h`<div class="table-wrap"><table><thead><tr><th>Item</th><th class="n">In stock</th><th>Unit</th><th class="n">Low level</th><th></th><th></th></tr></thead>
+      <tbody>${found.slice(0, 200).map((m) => h`<tr><td><b>${m.name}</b></td><td class="n ${m.qty < 0 ? 'owe' : ''}">${qtyText(m.qty)}</td><td>${m.unit}</td><td class="n">${qtyText(m.low_level)}</td>
+      <td>${m.qty <= m.low_level && h`<span class="tag low">Low</span>`}</td>
+      <td class="n">${isAdmin() && h`<button class="btn small" data-adjust="${m.id}">Add or remove</button>
+        <button class="btn small" data-moves="${m.id}">History</button> ${!m.product_id && h`<button class="btn small" data-edit="${m.id}">Edit</button>`}`}</td></tr>`)}</tbody></table></div>
+      <p class="muted">${found.length > 200 ? `Showing 200 of ${found.length}. Scan or search to find the others.` : found.length ? 'Stock goes down by itself when an item is billed.' : 'Nothing found.'}</p>`);
+  };
+  draw();
+  $('#q', main).oninput = (e) => { stockFilter.q = e.target.value; draw(); };
+  $('#low', main).onchange = (e) => { stockFilter.low = e.target.checked; draw(); };
+  onScan = (code) => {
+    const p = findByCode(products, code);
+    if (!p) { errorSound(); toast(`Barcode ${code} is not in the system.`, true); return; }
+    Object.assign(stockFilter, { q: p.name, low: false });
+    $('#q', main).value = p.name;
+    $('#low', main).checked = false;
+    draw();
+  };
+  if (!isAdmin()) return;
+  const find = (id) => rows.find((m) => m.id === Number(id));
+  const actions = {};
+  const on = (attr, fn) => { actions[attr] = fn; };
+  $('#list', main).onclick = (e) => {
+    const b = e.target.closest('button');
+    const attr = b && Object.keys(actions).find((a) => b.dataset[a]);
+    if (attr) act(b, async () => actions[attr](find(b.dataset[attr])));
+  };
+  $('#receive', main).onclick = () => go('receive');
+  const form = (m = {}) => {
+    openForm(m.id ? 'Edit material' : 'Add material', h`<label>Name<input name="name" required value="${m.name}"></label>
+      <div class="two"><label>Unit<input name="unit" required value="${m.unit}" placeholder="sheets, sq.ft, pcs"></label>
+      <label>Warn when stock is at or below<input name="low_level" inputmode="decimal" value="${m.low_level ?? 0}"></label></div>
+      ${m.id && h`<div><button type="button" class="btn small danger" id="del">Remove material</button></div>`}`,
+    async (v) => { await api('POST', '/materials', { ...v, id: m.id, low_level: num(v.low_level) }); refresh(); });
+    if (m.id) {
+      $('#del').onclick = (e) => {
+        if (confirm(`Remove ${m.name}?`)) act(e.target, async () => { await api('DELETE', `/materials/${m.id}`); dialog.close(); refresh(); });
+      };
+    }
+  };
+  $('#add', main).onclick = () => form();
+  on('edit', form);
+  on('adjust', (m) => openForm(m.name, h`<p style="margin:0">In stock now: <b>${qtyText(m.qty)} ${m.unit}</b></p>
+    <div class="two"><label>Type<select name="type">${options({ in: 'Add (purchase)', out: 'Remove (waste, damage)', count: 'Set to counted amount' })}</select></label>
+    <label>Quantity (${m.unit})<input name="qty" inputmode="decimal" required></label></div><label>Note<input name="reason"></label>`,
+  async (v) => {
+    const q = num(v.qty);
+    if (!(q >= 0)) throw new Error('Quantity is not a valid number');
+    const label = { in: 'Purchase', out: 'Waste', count: 'Stock count' }[v.type];
+    await api('POST', `/materials/${m.id}/adjust`, {
+      qty: v.type === 'in' ? q : v.type === 'out' ? -q : q - m.qty, reason: v.reason ? `${label}: ${v.reason}` : label,
+    });
+    refresh();
+  }));
+  on('moves', async (m) => {
+    const moves = await api('GET', `/materials/${m.id}/moves`);
+    openDialog(`${m.name} history`, moves.length ? h`<div class="table-wrap" style="margin:0"><table><thead><tr><th>Date</th><th>Reason</th><th>By</th><th class="n">Change</th></tr></thead>
+      <tbody>${moves.map((x) => h`<tr><td>${x.created_at.slice(0, 16)}</td><td>${x.reason}${x.seq && ` (INV-${String(x.seq).padStart(5, '0')})`}</td><td>${x.user_name}</td>
+      <td class="n">${x.qty > 0 && '+'}${qtyText(x.qty)}</td></tr>`)}</tbody></table></div>` : h`<p>No stock changes yet.</p>`);
+  });
+}
+
+// ---------- categories ----------
+async function manageCategories() {
+  const rows = await api('GET', '/categories');
+  openDialog('Categories', h`${rows.map((c, n) => h`<form class="cat-row" data-id="${c.id}">
+      <button type="button" class="btn small" data-move="-1" ${n === 0 ? 'disabled' : ''} aria-label="Move ${c.name} up">↑</button>
+      <button type="button" class="btn small" data-move="1" ${n === rows.length - 1 ? 'disabled' : ''} aria-label="Move ${c.name} down">↓</button>
+      <input name="name" value="${c.name}" required maxlength="60" aria-label="Category name">
+      <span class="muted">${c.products} products</span>
+      <button class="btn small">Rename</button>
+      <button type="button" class="btn small danger" data-del ${c.products ? 'disabled title="Move or remove its products first"' : ''}>Delete</button></form>`)}
+    <form class="cat-row" id="cat-add"><input name="name" required maxlength="60" placeholder="New category name" aria-label="New category name">
+      <button class="btn primary">Add category</button></form>
+    <p class="muted" style="margin:0">A category can be deleted when it has no products.</p>`);
+  dialog.addEventListener('close', () => { if (state.user) refresh(); }, { once: true, signal: categoryDialog() });
+  const save = (button, fn, message) => act(button, async () => { await fn(); await manageCategories(); toast(message); });
+  for (const form of $$('.cat-row', dialog)) {
+    const id = Number(form.dataset.id) || undefined;
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      const name = form.elements.name.value.trim();
+      save(e.submitter, async () => {
+        await api('POST', '/categories', { id, name });
+        // Keep the renamed category selected on the New bill screen.
+        if (id && category === rows.find((c) => c.id === id).name) category = name;
+      }, id ? 'Category renamed' : 'Category added');
+    };
+    $$('[data-move]', form).forEach((b) => {
+      b.onclick = () => {
+        const ids = rows.map((c) => c.id);
+        const from = ids.indexOf(id);
+        ids.splice(from + Number(b.dataset.move), 0, ids.splice(from, 1)[0]);
+        save(b, () => api('POST', '/categories/order', { ids }), 'Order changed');
+      };
+    });
+    const del = $('[data-del]', form);
+    if (del) del.onclick = () => { if (confirm('Delete this category?')) save(del, () => api('DELETE', `/categories/${id}`), 'Category deleted'); };
+  }
+}
+// The dialog is redrawn after each change; only its latest close listener should stay.
+let categoryAbort;
+function categoryDialog() {
+  categoryAbort?.abort();
+  categoryAbort = new AbortController();
+  return categoryAbort.signal;
+}
+
+// ---------- products ----------
+const productFilter = { q: '', category: 'All' };
+async function viewProducts(main) {
+  const [rows, materials, categories] = await Promise.all([api('GET', '/products'), api('GET', '/materials'), api('GET', '/categories')]);
+  const names = categories.map((c) => c.name);
+  if (!names.includes(productFilter.category)) productFilter.category = 'All';
+  rows.sort((a, b) => names.indexOf(a.category) - names.indexOf(b.category) || a.id - b.id);
+  render(main, h`<div class="head"><h1>Products and prices</h1><input type="search" id="q" placeholder="Scan or search" value="${productFilter.q}" aria-label="Search products">
+      <select id="category" aria-label="Category">${options(Object.fromEntries(['All', ...names].map((n) => [n, n === 'All' ? 'All categories' : n])), productFilter.category)}</select>
+      <button class="btn" id="cats">Edit categories</button><button class="btn" id="import">Import from Excel</button><button class="btn primary" id="add">Add product</button></div>
+    <div id="list"></div>`);
+  const draw = () => {
+    const words = productFilter.q.toLowerCase().split(/\s+/).filter(Boolean);
+    const found = rows.filter((p) => (productFilter.category === 'All' || p.category === productFilter.category)
+      && words.every((w) => p.name.toLowerCase().includes(w) || (p.barcodes || []).some((c) => c.toLowerCase().includes(w))));
+    render($('#list', main), h`<div class="table-wrap"><table><thead><tr><th>Product</th><th>Category</th><th class="n">Cost</th><th class="n">Price</th><th>Bulk prices</th><th>Stock</th></tr></thead>
+      <tbody>${found.slice(0, 200).map((p) => h`<tr class="click" data-edit="${p.id}"><td><button class="link">${p.name}</button><div class="muted">${(p.barcodes || []).join(', ')}</div></td><td>${p.category}</td>
+      <td class="n">${p.cost > 0 ? amount(p.cost) : '-'}</td><td class="n">${amount(p.price)}${p.pricing === 'sqft' && ' / sq.ft'}${p.discount_pct > 0 && h`<div><span class="tag ok">${p.discount_pct}% off</span></div>`}</td><td>${p.tiers.map((t) => `${qtyText(t.min_qty)}+: ${amount(t.price)}`).join(', ')}</td>
+      <td>${p.own_stock ? h`${qtyText(p.stock)} ${p.stock <= p.low_level && h`<span class="tag low">Low</span>`}` : h`<span class="muted">${materials.find((m) => m.id === p.material_id)?.name}</span>`}</td></tr>`)}</tbody></table></div>
+      ${found.length > 200 ? h`<p class="muted">Showing 200 of ${found.length}. Scan or search to find the others.</p>` : !found.length && h`<p class="muted">Nothing found.</p>`}`);
+  };
+  draw();
+  $('#q', main).oninput = (e) => { productFilter.q = e.target.value; draw(); };
+  $('#category', main).onchange = (e) => { productFilter.category = e.target.value; draw(); };
+  const tierRow = (t = {}) => h`<div class="two tier"><label>From quantity<input data-min inputmode="decimal" value="${t.min_qty}"></label>
+    <label>Price each<input data-price inputmode="decimal" value="${t.price != null && plain(t.price)}"></label></div>`;
+  const form = (p = { tiers: [], own_stock: true, category: productFilter.category }) => {
+    const shared = materials.filter((m) => !m.product_id);
+    const uses = p.own_stock ? 'own' : p.material_id || '';
+    openForm(p.id ? 'Edit product' : 'Add product', h`<label>Name<input name="name" required value="${p.name}"></label>
+      <label>Barcode (scan now; one per line if there are several)<textarea name="barcodes" data-scan rows="2">${(p.barcodes || []).join('\n')}</textarea></label>
+      <div class="two"><label>Category<select name="category" required>${options(Object.fromEntries(names.map((n) => [n, n])), p.category)}</select></label>
+        <label>Price is for<select name="pricing">${options({ unit: 'Each piece or page', sqft: 'Square foot (width × height)' }, p.pricing)}</select></label>
+        <label>Selling price<input name="price" inputmode="decimal" required value="${p.price != null && plain(p.price)}"></label>
+        <label>Cost price (to see profit)<input name="cost" inputmode="decimal" value="${p.cost > 0 && plain(p.cost)}"></label>
+        <label>Discount % (optional)<input name="discount_pct" inputmode="decimal" value="${p.discount_pct > 0 && p.discount_pct}" placeholder="0"></label></div>
+      <label>Stock<select name="uses">${options({ own: 'Count this item (books, pens, other goods)', '': 'Do not count (services)' }, uses)}
+        <optgroup label="Uses up a shared material">${options(Object.fromEntries(shared.map((m) => [m.id, `${m.name} (${m.unit})`])), uses)}</optgroup></select></label>
+      <div class="two" data-for="own">${p.own_stock && p.id ? h`<p class="muted" style="margin:0;align-self:end">In stock: ${qtyText(p.stock)}. Change it in Stock or Receive goods.</p>` : h`<label>In stock now<input name="stock" inputmode="decimal"></label>`}
+        <label>Warn when stock is at or below<input name="low_level" inputmode="decimal" value="${p.low_level ?? 0}"></label></div>
+      <label data-for="shared">Material used for 1 piece or sq.ft<input name="material_per_unit" inputmode="decimal" value="${!p.own_stock && p.material_id ? p.material_per_unit : 1}"></label>
+      <details ${p.tiers.length || p.min_charge ? 'open' : ''}><summary>Bulk prices and minimum charge</summary><div id="tiers">${[...p.tiers, {}].map(tierRow)}</div>
+        <button type="button" class="btn small" id="more" style="margin:8px 0">Add another bulk price</button>
+        <label>Minimum charge per line<input name="min_charge" inputmode="decimal" value="${plain(p.min_charge || 0)}"></label></details>
+      ${p.id && h`<div><button type="button" class="btn small danger" id="del">Remove product</button></div>`}`,
+    async (v, el) => {
+      const tiers = $$('.tier', el).map((r) => [$('[data-min]', r).value.trim(), $('[data-price]', r).value.trim()]).filter(([a, b]) => a || b);
+      if (tiers.some(([a, b]) => !a || !b)) throw new Error('Each bulk price needs both a quantity and a price');
+      await api('POST', '/products', {
+        id: p.id, name: v.name, category: v.category, pricing: v.pricing, price: toCents(v.price), min_charge: toCents(v.min_charge), cost: toCents(v.cost), discount_pct: num(v.discount_pct.replace('%', '')),
+        own_stock: v.uses === 'own', stock: num(v.stock || 0), low_level: num(v.low_level), barcodes: v.barcodes.split(/\s+/).filter(Boolean),
+        material_id: Number(v.uses) || null, material_per_unit: num(v.material_per_unit),
+        tiers: tiers.map(([a, b]) => ({ min_qty: num(a), price: toCents(b) })),
+      });
+      refresh();
+    });
+    const toggle = () => {
+      const { value } = $('[name=uses]', dialog);
+      $('[data-for=own]', dialog).hidden = value !== 'own';
+      $('[data-for=shared]', dialog).hidden = value === 'own' || value === '';
+    };
+    $('[name=uses]', dialog).onchange = toggle;
+    toggle();
+    $('#more').onclick = () => $('#tiers').insertAdjacentHTML('beforeend', esc(tierRow()));
+    if (p.id) {
+      $('#del').onclick = (e) => {
+        if (confirm(`Remove ${p.name}? Old bills keep it.`)) act(e.target, async () => { await api('DELETE', `/products/${p.id}`); dialog.close(); refresh(); });
+      };
+    }
+  };
+  onScan = (code) => {
+    const p = findByCode(rows, code);
+    if (p) form(p); else act(null, () => quickItem(code, refresh));
+  };
+  $('#cats', main).onclick = (e) => act(e.target, manageCategories);
+  $('#import', main).onclick = importItems;
+  $('#add', main).onclick = () => form();
+  $('#list', main).onclick = (e) => { const r = e.target.closest('[data-edit]'); if (r) form(rows.find((p) => p.id === Number(r.dataset.edit))); };
+}
+
+// Copying cells in Excel gives lines of text with tabs between the columns.
+function importItems() {
+  openForm('Import items from Excel', h`<p style="margin:0">In Excel, put the columns in this order, then copy the cells and paste them below:<br>
+      <b>Barcode, Name, Category, Selling price, Cost price, Stock</b></p>
+    <p class="muted" style="margin:0">Barcode, cost and stock can be empty. New categories are created. Items already here are skipped.
+      In Excel, set the barcode column to the Number format with 0 decimal places, or long codes are cut to 4.79E+12.</p>
+    <label>Paste here<textarea name="rows" rows="9" required style="white-space:pre;overflow-x:auto"></textarea></label>`, async (v) => {
+    const lines = v.rows.split(/\r?\n/).filter((l) => l.trim()).map((l) => l.split('\t').map((c) => c.trim()));
+    if (/barcode|name/i.test(lines[0].slice(0, 2).join(' ')) && Number.isNaN(num(lines[0][3] || 'x'))) lines.shift();
+    const rows = lines.map(([barcode = '', name = '', group = '', price = '', cost = '', stock = ''], n) => {
+      const bad = (what) => { throw new Error(`Row ${n + 1} (${name || barcode}): ${what}`); };
+      if (/^\d(\.\d+)?E\+\d+$/i.test(barcode)) bad('Excel shortened the barcode. Change that column to Number with 0 decimals and copy again.');
+      if (!price || !(num(price) >= 0)) bad('the selling price is not a number');
+      if (!(num(cost) >= 0) || !(num(stock) >= 0)) bad('the cost or stock is not a number');
+      return { barcode: barcode.replace(/\s/g, ''), name, category: group || 'Pens & Stationery', price: toCents(price), cost: toCents(cost), stock: num(stock) };
+    });
+    const r = await api('POST', '/products/import', { rows });
+    refresh();
+    toast(`${r.added} items added${r.skipped ? `, ${r.skipped} already here` : ''}`);
+  }, 'Import');
+}
+
+// ---------- receive goods ----------
+const newIntake = () => ({ items: [], supplier: '', method: '' });
+let intake = newIntake();
+async function viewReceive(main) {
+  let products = await api('GET', '/products');
+  render(main, h`<div class="head"><h1>Receive goods</h1></div>
+    <div class="card"><label>Scan each item, or search by name and press Enter<input id="q" type="search" autocomplete="off"></label><div class="cats" id="hits" style="margin:8px 0 0"></div></div>
+    <div id="list"></div>
+    <div class="card intake-end"><label>Supplier or bill number<input id="supplier" value="${intake.supplier}"></label>
+      <label>Record payment as an expense<select id="method"><option value="">No, not paid now</option>${options(METHOD, intake.method)}</select></label>
+      <div class="sum total"><span>Total cost</span><span id="sum"></span></div><button class="btn primary big" id="save">Add to stock</button></div>`);
+  const q = $('#q', main);
+  const goods = () => products.filter((p) => p.own_stock);
+  const hits = () => {
+    const words = q.value.toLowerCase().split(/\s+/).filter(Boolean);
+    return words.length ? goods().filter((p) => words.every((w) => p.name.toLowerCase().includes(w))).slice(0, 8) : [];
+  };
+  const total = () => intake.items.reduce((s, i) => s + Math.round(i.cost * i.qty), 0);
+  const drawTotal = () => { $('#sum', main).textContent = money(total() || 0); };
+  const draw = () => {
+    render($('#list', main), intake.items.length ? h`<div class="table-wrap"><table><thead><tr><th>Item</th><th class="n">In stock</th><th class="n">Quantity received</th><th class="n">Cost each</th><th class="n">Selling price</th><th></th></tr></thead>
+      <tbody>${intake.items.map((i, n) => h`<tr data-i="${n}"><td><b>${i.name}</b></td><td class="n">${qtyText(i.stock)}</td>
+        ${['qty', 'cost', 'price'].map((f) => h`<td class="n"><input class="cell" inputmode="decimal" data-f="${f}" value="${f === 'qty' ? i.qty : plain(i[f])}" aria-label="${f} of ${i.name}"></td>`)}
+        <td><button class="x" data-remove aria-label="Remove ${i.name}">×</button></td></tr>`)}</tbody></table></div>` : h`<div class="card empty">Scan the first item. Scanning the same item again adds one more.</div>`);
+    drawTotal();
+  };
+  const add = (p) => {
+    if (!p.own_stock) { errorSound(); toast(`${p.name} is not set to count its own stock. Change it in Products.`, true); return; }
+    const line = intake.items.find((i) => i.id === p.id);
+    if (line) line.qty += 1; else intake.items.unshift({ id: p.id, name: p.name, stock: p.stock, qty: 1, cost: p.cost, price: p.price });
+    q.value = '';
+    render($('#hits', main), '');
+    draw();
+    q.focus();
+  };
+  const scan = (code) => act(null, async () => {
+    const p = findByCode(products, code);
+    if (p) return add(p);
+    errorSound();
+    await quickItem(code, async (id) => { products = await api('GET', '/products'); add(products.find((x) => x.id === id)); }, false);
+  });
+  onScan = scan;
+  q.oninput = () => render($('#hits', main), hits().map((p) => h`<button data-add="${p.id}">${p.name}</button>`));
+  q.onkeydown = (e) => {
+    if (e.key !== 'Enter' || !q.value.trim()) return;
+    if (findByCode(products, q.value.trim()) || /^\d{8,14}$/.test(q.value.trim())) scan(q.value.trim());
+    else if (hits()[0]) add(hits()[0]);
+  };
+  $('#hits', main).onclick = (e) => { const b = e.target.closest('[data-add]'); if (b) add(products.find((p) => p.id === Number(b.dataset.add))); };
+  $('#list', main).oninput = (e) => {
+    const { f } = e.target.dataset;
+    intake.items[e.target.closest('tr').dataset.i][f] = f === 'qty' ? num(e.target.value) : toCents(e.target.value);
+    drawTotal();
+  };
+  $('#list', main).onclick = (e) => { const b = e.target.closest('[data-remove]'); if (b) { intake.items.splice(b.closest('tr').dataset.i, 1); draw(); } };
+  $('#supplier', main).oninput = (e) => { intake.supplier = e.target.value; };
+  $('#method', main).onchange = (e) => { intake.method = e.target.value; };
+  $('#save', main).onclick = (e) => act(e.target, async () => {
+    if (!intake.items.length) throw new Error('Scan at least one item');
+    await api('POST', '/receive', {
+      supplier: intake.supplier, method: intake.method || null,
+      items: intake.items.map((i) => ({ product_id: i.id, qty: i.qty, cost: i.cost, price: i.price })),
+    });
+    const n = intake.items.length;
+    intake = newIntake();
+    refresh();
+    toast(`${n} item${n === 1 ? '' : 's'} added to stock`);
+  });
+  draw();
+  q.focus();
+}
+
+// ---------- reports ----------
+const reportRange = { from: isoDate(), to: isoDate() };
+async function viewReports(main) {
+  const r = await api('GET', `/reports?${new URLSearchParams(reportRange)}`);
+  const sum = (o) => Object.values(o).reduce((a, b) => a + b, 0);
+  render(main, h`<div class="head"><h1>Reports</h1><button class="btn small" data-range="today">Today</button><button class="btn small" data-range="month">This month</button>${rangeFields(reportRange)}</div>
+    <div class="stats"><div class="card">Sales<b>${amount(r.sales.total)}</b><span class="muted">${r.sales.bills} bills, discount ${amount(r.sales.discount + (r.itemDiscount || 0))}</span></div>
+      <div class="card">Money received<b>${amount(sum(r.received))}</b><span class="muted">Includes old balances paid</span></div>
+      <div class="card">Profit on goods<b>${amount(r.goods.sales - r.goods.cost)}</b><span class="muted">Items with a cost price, before bill discounts</span></div>
+      <div class="card">Expenses<b>${amount(sum(r.expenses))}</b></div>
+      <div class="card">Customers owe (all dates)<b>${amount(r.outstanding)}</b></div></div>
+    <div class="table-wrap"><table><thead><tr><th>Paid by</th><th class="n">Received</th><th class="n">Expenses</th><th class="n">Net</th></tr></thead>
+      <tbody>${Object.entries(METHOD).map(([k, v]) => h`<tr><td>${v}</td><td class="n">${amount(r.received[k])}</td><td class="n">${amount(r.expenses[k])}</td><td class="n"><b>${amount(r.received[k] - r.expenses[k])}</b></td></tr>`)}</tbody></table></div>
+    <p class="muted">At closing time, cash in the drawer should be your opening cash plus the Cash net amount.</p>
+    <div class="cols"><div class="table-wrap"><table><thead><tr><th>Product (before bill discount)</th><th class="n">Quantity</th><th class="n">Sales</th><th class="n">Profit</th></tr></thead>
+      <tbody>${r.items.length ? r.items.map((i) => h`<tr><td>${i.name}</td><td class="n">${qtyText(i.qty)}</td><td class="n">${amount(i.total)}</td><td class="n">${i.cost > 0 ? amount(i.total - i.cost) : '-'}</td></tr>`) : h`<tr><td colspan="4" class="empty">No sales in these dates.</td></tr>`}</tbody></table></div>
+    <div class="table-wrap"><table><thead><tr><th>Day</th><th class="n">Bills</th><th class="n">Sales</th></tr></thead>
+      <tbody>${r.days.length ? r.days.map((d) => h`<tr><td>${d.day}</td><td class="n">${d.bills}</td><td class="n">${amount(d.total)}</td></tr>`) : h`<tr><td colspan="3" class="empty">No sales in these dates.</td></tr>`}</tbody></table></div></div>`);
+  bindRange(main, reportRange);
+  $$('[data-range]', main).forEach((b) => {
+    b.onclick = () => { Object.assign(reportRange, { from: b.dataset.range === 'today' ? isoDate() : monthStart(), to: isoDate() }); refresh(); };
+  });
+}
+
+// ---------- settings ----------
+async function viewSettings(main) {
+  const users = await api('GET', '/users');
+  const s = state.settings;
+  render(main, h`<div class="head"><h1>Settings</h1></div><div class="cols"><form class="card dlg" id="shop"><h2 style="margin:0">Shop and bill</h2>
+      <label>Shop name<input name="shop_name" required value="${s.shop_name}"></label><label>Address<textarea name="address" rows="2">${s.address}</textarea></label>
+      <label>Phone<input name="phone" value="${s.phone}"></label><label>Message at the bottom of the bill<input name="footer" value="${s.footer}"></label>
+      <div class="two"><label>Currency<input name="currency" required value="${s.currency}"></label>
+        <label>Bill paper<select name="paper">${options({ '80mm': '80mm roll (thermal printer)', A4: 'A4 sheet' }, s.paper)}</select></label></div>
+      <div><button class="btn primary">Save</button></div></form>
+    <div><div class="card"><h2>Users</h2><table><tbody>${users.map((u) => h`<tr><td><b>${u.name}</b><div class="muted">${u.username}</div></td>
+        <td>${u.role === 'admin' ? 'Admin' : 'Cashier'} ${!u.active && h`<span class="tag void">Blocked</span>`}</td><td class="n"><button class="btn small" data-user="${u.id}">Edit</button></td></tr>`)}</tbody></table>
+        <p class="muted">Cashiers cannot see reports, change products, cancel bills or open settings.</p><button class="btn" id="add">Add user</button>
+        <button class="btn" id="recovery">New recovery code</button><p class="muted" id="recovery-info" style="margin-bottom:0"></p></div>
+      <form class="card" id="license"><h2>License</h2><p>${{ active: `Active. Support until ${state.license.until}.`, expired: `Support ended on ${state.license.until}. Everything still works. Renew to get updates and help.`,
+    trial: `Trial: ${state.license.daysLeft} days left.`, ended: 'The trial has ended. New bills need a license key. Old bills, payments and backups still work.' }[state.license.status]}<br>
+        Computer ID: <b style="user-select:all" id="computer-id"></b></p>
+        <label>License key<textarea name="key" rows="3" required></textarea></label><p><button class="btn">Activate</button></p></form>
+      <div class="card"><h2>Backup</h2><div id="backup-info"></div>
+        <a class="btn" style="text-decoration:none;color:inherit" href="/api/backup" download>Download backup</a></div></div></div>`);
+  act(null, async () => { $('#computer-id').textContent = (await api('GET', '/help')).computerId; });
+  $('#license').onsubmit = (e) => {
+    e.preventDefault();
+    act($('button', e.target), async () => {
+      state.license = await api('POST', '/license', { key: e.target.elements.key.value });
+      shell();
+      toast('License activated');
+    });
+  };
+  const drawBackup = (b) => {
+    render($('#backup-info'), h`<p>${b.folder ? h`Google Drive folder: <b>${b.folder}</b><br>${b.time ? `Last copied: ${b.time.slice(0, 16)}` : 'Not copied yet'}`
+      : h`<span class="tag low">Google Drive not found</span> Install Google Drive for desktop on this computer and sign in. The POS then finds it by itself.`}</p>
+      ${b.error && h`<p class="owe">Backup problem: ${b.error}</p>`}
+      <p class="muted">A backup is saved within 2 minutes of any change, on this computer (data\\backups) and in the folder above. The last 30 days are kept.</p>
+      <div class="actions" style="margin-bottom:8px"><button class="btn" id="b-now">Back up now</button><button class="btn" id="b-folder">Change folder</button></div>`);
+    $('#b-now').onclick = (e) => act(e.target, async () => {
+      const r = await api('POST', '/backup-now', {});
+      drawBackup(r);
+      if (r.error) throw new Error(`Backup problem: ${r.error}`);
+      toast(r.folder ? 'Backup copied to the Google Drive folder' : 'Backup saved on this computer only');
+    });
+    $('#b-folder').onclick = () => openForm('Backup folder', h`<label>Folder path<input name="folder" value="${b.custom}" placeholder="G:\\My Drive\\POS Backup"></label>
+      <p class="muted" style="margin:0">Leave empty to find Google Drive automatically.</p>`, async (v) => { drawBackup(await api('POST', '/backup-folder', v)); });
+  };
+  act(null, async () => drawBackup(await api('GET', '/backup-status')));
+  $('#recovery').onclick = (e) => {
+    if (confirm('Make a new recovery code? The old one will stop working.')) {
+      act(e.target, async () => { const r = await api('POST', '/recovery', {}); refresh(); showRecoveryCode(r.recoveryCode); });
+    }
+  };
+  act(null, async () => {
+    const r = await api('GET', '/recovery');
+    render($('#recovery-info'), r.exists ? 'A recovery code is set. It is needed if you forget the admin password.'
+      : h`<span class="tag low">No recovery code</span> Make one now, so you can get in if you forget the admin password.`);
+  });
+  main.insertAdjacentHTML('beforeend', esc(h`<p class="muted">Version ${state.version}</p>`));
+  $('#shop').onsubmit = (e) => {
+    e.preventDefault();
+    act($('button', e.target), async () => {
+      state.settings = await api('POST', '/settings', Object.fromEntries(new FormData(e.target)));
+      shell();
+      toast('Settings saved');
+    });
+  };
+  const form = (u = {}) => openForm(u.id ? 'Edit user' : 'Add user', h`<label>Name<input name="name" required value="${u.name}"></label>
+    <label>Username<input name="username" required value="${u.username}" autocomplete="off"></label>
+    <label>${u.id ? 'New password (leave empty to keep)' : 'Password (at least 6 characters)'}<input type="password" name="password" autocomplete="new-password" ${u.id ? '' : 'required'}></label>
+    <label>Role<select name="role">${options({ cashier: 'Cashier', admin: 'Admin' }, u.role)}</select></label>
+    ${u.id && h`<label class="check"><input type="checkbox" name="blocked" ${u.active ? '' : 'checked'}> Block this user from logging in</label>`}`,
+  async (v) => { await api('POST', '/users', { ...v, id: u.id, active: !v.blocked }); refresh(); });
+  $('#add', main).onclick = () => form();
+  $$('[data-user]', main).forEach((b) => { b.onclick = () => form(users.find((u) => u.id === Number(b.dataset.user))); });
+}
+
+document.addEventListener('keydown', (e) => {
+  if (!state.user || dialog.open || state.view !== 'pos') return;
+  if (e.key === 'F2') { e.preventDefault(); $('#find')?.focus(); }
+  if (e.key === 'F8') { e.preventDefault(); $('#save-only')?.click(); }
+  if (e.key === 'F9') { e.preventDefault(); $('#save')?.click(); }
+});
+start().catch((e) => toast(e.message, true));

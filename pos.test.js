@@ -1,0 +1,317 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, readdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { createApp } from './server.js';
+import { tierPrice, lineAmount } from './public/pricing.js';
+
+const dir = mkdtempSync(join(tmpdir(), 'pos-test-'));
+const seller = generateKeyPairSync('ed25519');
+let day = '2026-01-01';
+const app = createApp(dir, { computerId: 'AAAA-BBBB-CCCC', publicKey: seller.publicKey, clock: () => day });
+let base;
+let products;
+const cookies = {};
+async function call(who, method, path, body) {
+  const res = await fetch(base + path, {
+    method,
+    headers: { ...(body && { 'Content-Type': 'application/json' }), ...(cookies[who] && { Cookie: cookies[who] }) },
+    body: body && JSON.stringify(body),
+  });
+  const set = res.headers.get('set-cookie');
+  if (set) cookies[who] = set.split(';')[0];
+  return { status: res.status, data: await res.json() };
+}
+const product = (name) => products.find((p) => p.name === name);
+const stock = async (id) => (await call('boss', 'GET', '/materials')).data.find((m) => m.id === id).qty;
+const line = (p, qty, extra) => ({ product_id: p.id, description: p.name, qty, unit_price: p.price, ...extra });
+
+before(async () => {
+  await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+  base = `http://127.0.0.1:${app.server.address().port}/api`;
+  const setup = { shop_name: 'T', name: 'Boss', username: 'boss', password: 'secret1' };
+  assert.equal((await call('boss', 'POST', '/setup', setup)).status, 200);
+  await call('boss', 'POST', '/users', { name: 'Cash', username: 'cash', password: 'secret2', role: 'cashier' });
+  assert.equal((await call('cash', 'POST', '/login', { username: 'cash', password: 'secret2' })).status, 200);
+  products = (await call('boss', 'GET', '/products')).data;
+});
+after(() => {
+  app.server.closeAllConnections();
+  app.server.close();
+  app.db.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('pricing: bulk tiers, square feet, inches and minimum charge', () => {
+  const p = { price: 1000, tiers: [{ min_qty: 100, price: 800 }, { min_qty: 500, price: 600 }] };
+  assert.deepEqual([99, 100, 500].map((q) => tierPrice(p, q)), [1000, 800, 600]);
+  const b = { pricing: 'sqft', qty: 2, unit_price: 12000, min_charge: 50000 };
+  assert.equal(lineAmount({ ...b, width: 6, height: 3, size_unit: 'ft' }), 432000);
+  assert.equal(lineAmount({ ...b, width: 72, height: 36, size_unit: 'in' }), 432000);
+  assert.equal(lineAmount({ ...b, width: 1, height: 1, size_unit: 'ft' }), 50000);
+});
+
+test('access control', async () => {
+  assert.equal((await call('nobody', 'GET', '/products')).status, 401);
+  const setup = { shop_name: 'x', name: 'x', username: 'x', password: 'xxxxxx' };
+  assert.equal((await call('nobody', 'POST', '/setup', setup)).status, 403);
+  for (const [m, p, b] of [['GET', '/reports'], ['GET', '/users'], ['GET', '/backup'],
+    ['POST', '/products', {}], ['POST', '/invoices/1/void', {}]]) {
+    assert.equal((await call('cash', m, p, b)).status, 403, p);
+  }
+});
+
+test('job with advance, balance payment, then cancel restores stock and money', async () => {
+  const flex = product('Flex banner');
+  const start = await stock(flex.material_id);
+  const bill = {
+    kind: 'sale', job: true, due_date: '2030-01-01', discount: 2000,
+    items: [line(flex, 2, { width: 6, height: 3, size_unit: 'ft' })],
+    payment: { amount: 100000, method: 'cash' },
+  };
+  assert.equal((await call('cash', 'POST', '/invoices', bill)).status, 400, 'customer required');
+  assert.equal(await stock(flex.material_id), start, 'failed bill leaves stock alone');
+  const customer = { name: 'Kumar', phone: '0771234567' };
+  const { data: i } = await call('cash', 'POST', '/invoices', { ...bill, customer });
+  assert.deepEqual([i.number, i.total, i.balance, i.status], ['INV-00001', 430000, 330000, 'pending']);
+  assert.equal(await stock(flex.material_id), start - 36);
+  assert.equal((await call('cash', 'GET', '/customers')).data[0].balance, 330000);
+  assert.equal((await call('cash', 'POST', `/invoices/${i.id}/payments`, { amount: 330001, method: 'card' })).status, 400);
+  assert.equal((await call('cash', 'POST', `/invoices/${i.id}/payments`, { amount: 330000, method: 'card' })).data.balance, 0);
+  assert.equal((await call('cash', 'POST', `/invoices/${i.id}/status`, { status: 'ready' })).data.status, 'ready');
+  let r = (await call('boss', 'GET', '/reports')).data;
+  assert.deepEqual([r.sales.total, r.received.cash, r.received.card], [430000, 100000, 330000]);
+  assert.equal((await call('boss', 'POST', `/invoices/${i.id}/void`, { reason: 'test' })).data.voided, 1);
+  assert.equal((await call('boss', 'POST', `/invoices/${i.id}/void`, { reason: 'test' })).status, 400);
+  assert.equal(await stock(flex.material_id), start);
+  r = (await call('boss', 'GET', '/reports')).data;
+  assert.deepEqual([r.sales.total, r.received.cash, r.received.card, r.outstanding], [0, 0, 0, 0]);
+});
+
+test('quotation does not touch stock and can be billed once', async () => {
+  const copy = product('Photocopy A4 B/W');
+  const start = await stock(copy.material_id);
+  const { data: quote } = await call('cash', 'POST', '/invoices', { kind: 'quote', items: [line(copy, 10)] });
+  assert.equal(quote.number, 'QUO-00001');
+  assert.equal(await stock(copy.material_id), start);
+  const sale = { kind: 'sale', from_quote: quote.id, items: [line(copy, 10)], payment: { amount: 10000, method: 'cash' } };
+  assert.equal((await call('cash', 'POST', '/invoices', sale)).data.status, 'delivered');
+  assert.equal((await call('cash', 'POST', '/invoices', sale)).status, 400);
+  assert.equal(await stock(copy.material_id), start - 10);
+});
+
+test('bad input is rejected', async () => {
+  const p = products[0];
+  for (const item of [line(p, 0), line(p, -1), line(p, 1, { unit_price: 1.5 }), line(p, '5'),
+    { description: '', qty: 1, unit_price: 1 }]) {
+    const bill = { kind: 'sale', items: [item], customer: { name: 'A' } };
+    assert.equal((await call('cash', 'POST', '/invoices', bill)).status, 400);
+  }
+});
+
+test('order with advance is finished by deliver', async () => {
+  const items = [{ description: 'Banner', qty: 1, unit_price: 500000 }];
+  const order = async () => (await call('cash', 'POST', '/invoices', {
+    kind: 'sale', job: true, items, customer: { name: 'Nila' }, payment: { amount: 200000, method: 'cash' } })).data;
+  const a = await order();
+  const deliver = (id, amount) => call('cash', 'POST', `/invoices/${id}/deliver`, { amount, method: 'cash' });
+  assert.equal((await deliver(a.id, 300001)).status, 400);
+  assert.equal((await call('cash', 'GET', `/invoices/${a.id}`)).data.status, 'pending');
+  const done = (await deliver(a.id, 300000)).data;
+  assert.deepEqual([done.status, done.balance, done.payments.length], ['delivered', 0, 2]);
+  assert.equal((await deliver(a.id, 0)).status, 400);
+  const credit = (await deliver((await order()).id, 100000)).data;
+  assert.deepEqual([credit.status, credit.balance], ['delivered', 200000]);
+});
+
+test('extra charge raises total and balance until delivery', async () => {
+  const { data: i } = await call('cash', 'POST', '/invoices', {
+    kind: 'sale', job: true, discount: 1000, items: [{ description: 'Banner', qty: 1, unit_price: 50000 }],
+    customer: { name: 'Nila' }, payment: { amount: 20000, method: 'cash' } });
+  const charge = (amount) => call('cash', 'POST', `/invoices/${i.id}/charge`, { description: 'Design', amount });
+  assert.equal((await charge(0)).status, 400);
+  const { data: c } = await charge(15000);
+  assert.deepEqual([c.subtotal, c.total, c.balance, c.items.length], [65000, 64000, 44000, 2]);
+  await call('cash', 'POST', `/invoices/${i.id}/deliver`, { amount: 44000, method: 'cash' });
+  assert.equal((await charge(15000)).status, 400);
+});
+
+test('all bills of a customer are found by phone in any format', async () => {
+  for (const phone of ['076 555 1234', '0765551234', '+94765551234']) {
+    await call('cash', 'POST', '/invoices', {
+      kind: 'sale', items: [{ description: 'Copy', qty: 1, unit_price: 1000 }], customer: { name: 'Ravi', phone } });
+  }
+  for (const q of ['0765551234', '076-555-1234', '+94 76 555 1234']) {
+    assert.equal((await call('cash', 'GET', `/invoices?${new URLSearchParams({ q })}`)).data.length, 3, q);
+  }
+  const ravi = (await call('cash', 'GET', '/customers')).data.filter((c) => c.name === 'Ravi');
+  assert.deepEqual(ravi.map((c) => [c.bills, c.balance]), [[3, 3000]]);
+});
+
+test('admin password can be reset once with the recovery code only', async () => {
+  const recover = (body) => call('nobody', 'POST', '/recover', { username: 'boss', password: 'newpass1', ...body });
+  assert.equal((await call('cash', 'POST', '/recovery', {})).status, 403);
+  assert.equal((await call('nobody', 'GET', '/state')).data.settings.recovery_hash, undefined);
+  const { recoveryCode: code } = (await call('boss', 'POST', '/recovery', {})).data;
+  assert.equal((await recover({ code: 'AAAA-AAAA-AAAA-AAAA' })).status, 401);
+  assert.equal((await recover({ code: '' })).status, 401);
+  assert.equal((await recover({ code, username: 'cash' })).status, 401, 'cashier is not an admin');
+  assert.equal((await recover({ code, password: '123' })).status, 400);
+  const done = await recover({ code: code.toLowerCase().replaceAll('-', ' ') });
+  assert.equal(done.status, 200);
+  assert.notEqual(done.data.recoveryCode, code);
+  assert.equal((await recover({ code })).status, 401, 'a code works once');
+  assert.equal((await call('boss', 'GET', '/users')).status, 401, 'old sessions end');
+  assert.equal((await call('boss', 'POST', '/login', { username: 'boss', password: 'secret1' })).status, 401);
+  assert.equal((await call('boss', 'POST', '/login', { username: 'boss', password: 'newpass1' })).status, 200);
+});
+
+test('license: trial, wrong keys, active, expired', async () => {
+  const makeKey = (computer, until, key = seller.privateKey) => {
+    const data = Buffer.from(JSON.stringify({ shop: 'T', computer, until })).toString('base64url');
+    return `${data}.${sign(null, Buffer.from(data), key).toString('base64url')}`;
+  };
+  const status = async () => (await call('cash', 'GET', '/state')).data.license.status;
+  const bill = async () => (await call('cash', 'POST', '/invoices', { kind: 'quote', items: [line(products[0], 1)] })).status;
+  const activate = (key, who = 'boss') => call(who, 'POST', '/license', { key });
+  assert.equal((await call('nobody', 'GET', '/state')).data.license, null);
+  day = '2026-01-14';
+  assert.deepEqual([await status(), await bill()], ['trial', 200]);
+  day = '2026-01-15';
+  assert.deepEqual([await status(), await bill()], ['ended', 402]);
+  assert.equal((await call('cash', 'GET', '/invoices')).status, 200, 'old bills still open');
+  const good = makeKey('AAAA-BBBB-CCCC', '2026-12-31');
+  assert.equal((await activate(good, 'cash')).status, 403);
+  assert.equal((await activate(makeKey('AAAA-BBBB-CCCC', '2026-12-31', generateKeyPairSync('ed25519').privateKey))).status, 400);
+  assert.equal((await activate(makeKey('AAAA-BBBB-DDDD', '2026-12-31'))).status, 400);
+  assert.equal((await activate('nonsense')).status, 400);
+  assert.deepEqual([await status(), await bill()], ['ended', 402]);
+  assert.equal((await activate(`${good.slice(0, 40)}\n ${good.slice(40)}`)).status, 200, 'line breaks from WhatsApp are fine');
+  assert.deepEqual([await status(), await bill()], ['active', 200]);
+  day = '2027-01-01';
+  assert.deepEqual([await status(), await bill()], ['expired', 200]);
+  const help = (await call('cash', 'GET', '/help')).data;
+  assert.equal(help.computerId, 'AAAA-BBBB-CCCC');
+  assert.doesNotMatch(JSON.stringify(help), /Kumar|Ravi|0771234567/);
+  assert.equal((await call('nobody', 'GET', '/state')).data.settings.license_key, undefined);
+});
+
+test('goods: barcode, own stock, receiving, profit, removal', async () => {
+  const book = { name: 'CR book 80', category: 'Books & Copies', pricing: 'unit', price: 15000, cost: 11000, own_stock: true,
+    stock: 10, low_level: 3, barcodes: ['4791234567890', '4791234567891'] };
+  assert.equal((await call('cash', 'POST', '/products', book)).status, 403);
+  const { id } = (await call('boss', 'POST', '/products', book)).data;
+  const find = async (who = 'boss') => (await call(who, 'GET', '/products')).data.find((p) => p.id === id);
+  let p = await find();
+  assert.deepEqual([p.own_stock, p.stock, p.barcodes], [1, 10, book.barcodes]);
+  assert.equal((await find('cash')).cost, undefined, 'cashiers do not see cost');
+  const clash = await call('boss', 'POST', '/products', { ...book, name: 'Other', barcodes: ['4791234567891'] });
+  assert.equal(clash.status, 400);
+  assert.match(clash.data.error, /CR book 80/);
+  assert.equal((await call('boss', 'GET', '/products')).data.filter((x) => x.name === 'Other').length, 0);
+
+  const before = (await call('boss', 'GET', '/reports')).data.goods;
+  const bill = (await call('cash', 'POST', '/invoices', { kind: 'sale', items: [line(p, 4)], payment: { amount: 60000, method: 'cash' } })).data;
+  assert.equal(bill.items[0].cost_total, undefined);
+  assert.equal((await find()).stock, 6);
+  const after = (await call('boss', 'GET', '/reports')).data.goods;
+  assert.deepEqual([after.sales - before.sales, after.cost - before.cost], [60000, 44000]);
+
+  const spent = (await call('boss', 'GET', '/reports')).data.expenses.bank;
+  const r = await call('boss', 'POST', '/receive', { supplier: 'Atlas', method: 'bank', items: [{ product_id: id, qty: 20, cost: 12000, price: 16000 }] });
+  assert.equal(r.data.total, 240000);
+  p = await find();
+  assert.deepEqual([p.stock, p.cost, p.price], [26, 12000, 16000]);
+  assert.equal((await call('boss', 'GET', '/reports')).data.expenses.bank - spent, 240000);
+  const service = product('Scanning (page)');
+  assert.equal((await call('boss', 'POST', '/receive', { items: [{ product_id: service.id, qty: 1, cost: 1, price: 1 }] })).status, 400);
+
+  await call('boss', 'POST', '/products', { ...p, own_stock: true, name: 'CR book 80 pages', stock: 99 });
+  assert.deepEqual([(await find()).stock, (await find()).name], [26, 'CR book 80 pages'], 'editing never resets stock');
+  assert.equal((await call('boss', 'DELETE', `/products/${id}`)).status, 200);
+  assert.equal((await call('boss', 'POST', '/products', { ...book, name: 'New book' })).status, 200, 'a removed item frees its barcode');
+});
+
+test('item discount: percent, amount, limits, report', async () => {
+  const p = products[0]; // 10.00 each
+  const bill = (extra, discount = 0) => call('cash', 'POST', '/invoices', { kind: 'sale', customer: { name: 'D' }, discount, items: [line(p, 10, extra)] });
+  const before = (await call('boss', 'GET', '/reports')).data;
+  const a = (await bill({ discount_pct: 10 }, 500)).data;
+  assert.deepEqual([a.items[0].amount, a.items[0].discount, a.items[0].discount_pct, a.subtotal, a.total], [9000, 1000, 10, 9000, 8500]);
+  const b = (await bill({ discount: 2500 })).data;
+  assert.deepEqual([b.items[0].amount, b.items[0].discount, b.total], [7500, 2500, 7500]);
+  assert.equal((await bill({ discount_pct: 100 })).data.total, 0);
+  for (const bad of [{ discount: 10001 }, { discount: -1 }, { discount_pct: 101 }, { discount_pct: -5 }, { discount_pct: '10' }]) {
+    assert.equal((await bill(bad)).status, 400, JSON.stringify(bad));
+  }
+  const after = (await call('boss', 'GET', '/reports')).data;
+  assert.equal(after.itemDiscount - before.itemDiscount, 1000 + 2500 + 10000);
+  assert.equal(after.sales.total - before.sales.total, 16000);
+  const { id } = (await call('boss', 'POST', '/products', { name: 'Sale pen', category: 'Pens & Stationery', pricing: 'unit', price: 5000, own_stock: true, discount_pct: 15 })).data;
+  assert.equal((await call('cash', 'GET', '/products')).data.find((x) => x.id === id).discount_pct, 15);
+});
+
+test('goods: import list', async () => {
+  const rows = [
+    { barcode: '8901234500001', name: 'Blue pen', category: 'Pens & Stationery', price: 3000, cost: 2000, stock: 50 },
+    { barcode: '', name: 'Eraser', category: 'School items', price: 2000, cost: 0, stock: 0 },
+  ];
+  assert.deepEqual((await call('boss', 'POST', '/products/import', { rows })).data, { added: 2, skipped: 0 });
+  assert.deepEqual((await call('boss', 'POST', '/products/import', { rows })).data, { added: 0, skipped: 2 });
+  const bad = await call('boss', 'POST', '/products/import', { rows: [{ ...rows[0], barcode: '777', name: 'Good' }, { ...rows[0], barcode: '888', name: '' }] });
+  assert.match(bad.data.error, /^Row 2/);
+  const all = (await call('boss', 'GET', '/products')).data;
+  assert.equal(all.some((p) => p.name === 'Good'), false, 'a bad row imports nothing');
+  assert.equal(all.find((p) => p.name === 'Blue pen').stock, 50);
+});
+
+test('categories: add, rename, order, delete', async () => {
+  const list = async () => (await call('cash', 'GET', '/categories')).data;
+  const first = (await list())[0];
+  assert.equal(first.name, 'Copy & Print');
+  assert.equal((await call('cash', 'POST', '/categories', { name: 'X' })).status, 403);
+  assert.equal((await call('boss', 'POST', '/categories', { name: 'copy & print' })).status, 400);
+  assert.equal((await call('boss', 'POST', '/categories', { name: 'T-Shirts' })).status, 200);
+  const added = (await list()).find((c) => c.name === 'T-Shirts');
+  assert.equal(added.name, 'T-Shirts');
+  await call('boss', 'POST', '/categories', { id: first.id, name: 'Copies' });
+  assert.equal((await call('cash', 'GET', '/products')).data[0].category, 'Copies');
+  assert.equal((await call('boss', 'DELETE', `/categories/${first.id}`)).status, 400);
+  await call('boss', 'POST', '/categories/order', { ids: [added.id, ...(await list()).map((c) => c.id).filter((i) => i !== added.id)] });
+  assert.equal((await list())[0].name, 'T-Shirts');
+  assert.equal((await call('boss', 'DELETE', `/categories/${added.id}`)).status, 200);
+  assert.equal((await list())[0].name, 'Copies');
+});
+
+test('search, expenses and backup', async () => {
+  assert.equal((await call('cash', 'GET', '/invoices?q=INV-00002')).data.length, 1);
+  assert.equal((await call('cash', 'GET', '/invoices?q=kumar')).data.length, 1);
+  await call('cash', 'POST', '/expenses', { description: 'Ink', amount: 5000, method: 'cash' });
+  assert.equal((await call('boss', 'GET', '/reports')).data.expenses.cash, 5000);
+  app.backup();
+  assert.equal(readdirSync(join(dir, 'backups')).length, 1);
+  const cloud = join(dir, 'My Drive', 'POS Backup');
+  assert.equal((await call('cash', 'POST', '/backup-folder', { folder: cloud })).status, 403);
+  assert.equal((await call('boss', 'POST', '/backup-folder', { folder: 'abc' })).status, 400);
+  const status = (await call('boss', 'POST', '/backup-folder', { folder: cloud })).data;
+  assert.deepEqual([status.folder, status.error, !!status.time], [cloud, null, true]);
+  const bills = () => {
+    const copy = new DatabaseSync(join(cloud, readdirSync(cloud)[0]), { readOnly: true });
+    try { return copy.prepare('SELECT COUNT(*) AS n FROM invoices').get().n; } finally { copy.close(); }
+  };
+  const before = bills();
+  await call('cash', 'POST', '/invoices', { kind: 'quote', items: [line(products[0], 1)] });
+  app.backup();
+  assert.equal(bills(), before + 1, 'same-day backup is refreshed');
+  assert.equal(readdirSync(cloud).length, 1);
+  assert.equal((await call('nobody', 'GET', '/state')).data.settings.backup_folder, undefined);
+  // A path that cannot be created is reported, and the local backup still works.
+  const bad = (await call('boss', 'POST', '/backup-folder', { folder: join(dir, 'pos.db', 'x') })).data;
+  assert.ok(bad.error);
+  assert.equal(readdirSync(join(dir, 'backups')).length, 1);
+  const res = await fetch(`${base}/backup`, { headers: { Cookie: cookies.boss } });
+  assert.match(Buffer.from(await res.arrayBuffer()).subarray(0, 15).toString(), /^SQLite format 3/);
+});
