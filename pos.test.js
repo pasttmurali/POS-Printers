@@ -323,6 +323,40 @@ test('barcodes for items without one', async () => {
   for (const c of ['20000001', '4791234567890', 'AB-12']) assert.equal(code128(c).reduce((a, b) => a + b, 0) % 11, 2);
 });
 
+test('printing and goods sections, combos, grouped bill lines', async () => {
+  const cats = (await call('cash', 'GET', '/categories')).data;
+  const sec = (n) => cats.find((c) => c.name === n).section;
+  assert.deepEqual([sec('Copy & Print'), sec('Large Format'), sec('Books & Copies'), sec('Pens & Stationery')], ['print', 'print', 'goods', 'goods']);
+  assert.equal((await call('boss', 'POST', '/categories', { name: 'Bags', section: 'goods' })).status, 200);
+  const bags = (await call('cash', 'GET', '/categories')).data.find((c) => c.name === 'Bags');
+  assert.equal(bags.section, 'goods');
+  assert.equal((await call('boss', 'POST', '/categories', { id: bags.id, name: 'Bags', section: 'print' })).status, 200);
+  assert.equal((await call('boss', 'POST', '/categories', { id: bags.id, name: 'Bags', section: 'other' })).status, 400);
+  assert.equal((await call('cash', 'GET', '/categories')).data.find((c) => c.name === 'Bags').section, 'print');
+  await call('boss', 'POST', '/categories', { id: bags.id, name: 'Bags' });
+  assert.equal((await call('cash', 'GET', '/categories')).data.find((c) => c.name === 'Bags').section, 'print', 'renaming keeps the section');
+
+  const cut = (await call('boss', 'POST', '/products', { name: 'Cutting', category: 'Finishing', pricing: 'unit', price: 2000 })).data.id;
+  const page = product('Printout A4 B/W');
+  const combo = { name: 'Bookmark', items: [{ product_id: page.id, qty: 100 }, { product_id: cut, qty: 1 }] };
+  assert.equal((await call('cash', 'POST', '/combos', combo)).status, 403);
+  assert.equal((await call('boss', 'POST', '/combos', { ...combo, items: [] })).status, 400);
+  assert.equal((await call('boss', 'POST', '/combos', { ...combo, items: [{ product_id: 99999, qty: 1 }] })).status, 400);
+  const { id } = (await call('boss', 'POST', '/combos', combo)).data;
+  assert.equal((await call('boss', 'POST', '/combos', combo)).status, 400, 'names are unique');
+  assert.deepEqual((await call('cash', 'GET', '/combos')).data, [{ id, name: 'Bookmark', items: combo.items }]);
+  await call('boss', 'POST', '/combos', { id, name: 'Bookmark', items: [combo.items[0]] });
+  assert.equal((await call('cash', 'GET', '/combos')).data[0].items.length, 1);
+
+  const bill = (await call('cash', 'POST', '/invoices', { kind: 'sale', items: [
+    { ...line(page, 100), group_name: 'Bookmark' }, { ...line({ id: cut, name: 'Cutting', price: 2000 }, 1), group_name: 'Bookmark' }, line(product('Scanning (page)'), 2),
+  ], payment: { amount: 40000, method: 'cash' }, customer: { name: 'G' } })).data;
+  assert.deepEqual(bill.items.map((i) => i.group_name), ['Bookmark', 'Bookmark', '']);
+  assert.equal((await call('boss', 'DELETE', `/combos/${id}`)).status, 200);
+  assert.equal((await call('cash', 'GET', '/combos')).data.length, 0);
+  assert.equal((await call('cash', 'GET', `/invoices/${bill.id}`)).data.items[0].group_name, 'Bookmark', 'old bills keep their group');
+});
+
 test('categories: add, rename, order, delete', async () => {
   const list = async () => (await call('cash', 'GET', '/categories')).data;
   const first = (await list())[0];

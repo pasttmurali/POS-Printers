@@ -144,6 +144,19 @@ function upgrade(db) {
       ALTER TABLE invoice_items ADD COLUMN returned_at TEXT;
       PRAGMA user_version = 3;`);
   }
+  if (version < 4) {
+    // Two parts of the shop: printing work and goods for sale. Combos add the parts of a job (print, cutting) in one tap.
+    db.exec(`
+      ALTER TABLE categories ADD COLUMN section TEXT NOT NULL DEFAULT 'print' CHECK (section IN ('print','goods'));
+      UPDATE categories SET section = 'goods' WHERE name IN ('Books & Copies', 'Pens & Stationery')
+        OR (EXISTS (SELECT 1 FROM products p WHERE p.category = categories.name AND p.active = 1)
+          AND NOT EXISTS (SELECT 1 FROM products p WHERE p.category = categories.name AND p.active = 1
+            AND NOT EXISTS (SELECT 1 FROM materials m WHERE m.product_id = p.id)));
+      ALTER TABLE invoice_items ADD COLUMN group_name TEXT NOT NULL DEFAULT '';
+      CREATE TABLE combos (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+      CREATE TABLE combo_items (combo_id INTEGER NOT NULL REFERENCES combos(id), product_id INTEGER NOT NULL REFERENCES products(id), qty REAL NOT NULL);
+      PRAGMA user_version = 4;`);
+  }
 }
 
 export function openDb(dir) {

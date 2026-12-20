@@ -173,7 +173,7 @@ export function createApp(dataDir, {
       ...shape(row),
       // No cost_total: cashiers see bills, but not what the goods cost.
       items: all(`SELECT id, product_id, description, pricing, width, height, size_unit, qty, unit_price, min_charge, amount,
-        discount, discount_pct, return_of, returned_at FROM invoice_items WHERE invoice_id = ? ORDER BY id`, id),
+        discount, discount_pct, return_of, returned_at, group_name FROM invoice_items WHERE invoice_id = ? ORDER BY id`, id),
       payments: all(`SELECT p.*, u.name AS user_name FROM payments p JOIN users u ON u.id = p.user_id
         WHERE invoice_id = ? ORDER BY p.id`, id),
     };
@@ -214,6 +214,7 @@ export function createApp(dataDir, {
         min_charge: p ? p.min_charge : 0,
         width: null, height: null, size_unit: null,
         discount_pct: percent(raw.discount_pct), discount: cents(raw.discount ?? 0, 'Item discount'),
+        group_name: text(raw.group_name, 'Group', { max: 100 }),
       };
       if (item.pricing === 'sqft') {
         item.width = number(raw.width, 'Width', { positive: true });
@@ -248,11 +249,11 @@ export function createApp(dataDir, {
       kind, seq, customerId, subtotal, discount, total, status, due, notes, user.id, now()).lastInsertRowid;
       for (const i of items) {
         run(`INSERT INTO invoice_items
-          (invoice_id, product_id, description, pricing, width, height, size_unit, qty, unit_price, min_charge, amount, cost_total, discount, discount_pct)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          (invoice_id, product_id, description, pricing, width, height, size_unit, qty, unit_price, min_charge, amount, cost_total, discount, discount_pct, group_name)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         id, i.product?.id ?? null, i.description, i.pricing, i.width, i.height, i.size_unit,
         i.qty, i.unit_price, i.min_charge, i.amount, Math.round((i.product?.cost || 0) * billableQty(i)),
-        i.discount, i.discount_pct);
+        i.discount, i.discount_pct, i.group_name);
         if (kind === 'sale' && i.product?.material_id && i.product.material_per_unit) {
           moveStock(i.product.material_id, -billableQty(i) * i.product.material_per_unit, 'Sale', id, user.id);
         }
@@ -311,7 +312,7 @@ export function createApp(dataDir, {
   // Route key: "METHOD /path". Handlers return the JSON to send.
   const open = {
     'GET /state': ({ req }) => ({
-      needsSetup: !get('SELECT 1 FROM users LIMIT 1'), user: currentUser(req) || null, settings: settings(), version: VERSION, itemDiscount: true, returns: true, camera: true,
+      needsSetup: !get('SELECT 1 FROM users LIMIT 1'), user: currentUser(req) || null, settings: settings(), version: VERSION, itemDiscount: true, returns: true, camera: true, sections: true,
       license: currentUser(req) ? license() : null, support: SELLER.whatsapp,
     }),
     'POST /setup': ({ b, res }) => {
@@ -381,6 +382,14 @@ export function createApp(dataDir, {
           ...p, cost: user.role === 'admin' ? p.cost : undefined,
           tiers: tiers.get(p.id) || [], barcodes: (codes.get(p.id) || []).map((c) => c.code),
         }));
+    },
+    // A combo is the parts of one kind of job, added to the bill together: the printing and the cutting.
+    'GET /combos': () => {
+      const parts = Map.groupBy(all(`SELECT c.combo_id, c.product_id, c.qty FROM combo_items c
+        JOIN products p ON p.id = c.product_id AND p.active = 1 ORDER BY c.rowid`), (r) => r.combo_id);
+      return all('SELECT * FROM combos ORDER BY id').map((c) => ({
+        ...c, items: (parts.get(c.id) || []).map(({ product_id, qty }) => ({ product_id, qty })),
+      }));
     },
     'GET /categories': () => all(`SELECT c.*, COUNT(p.id) AS products FROM categories c
       LEFT JOIN products p ON p.category = c.name AND p.active = 1 GROUP BY c.id ORDER BY c.sort, c.id`),
@@ -500,9 +509,9 @@ export function createApp(dataDir, {
         const cost = get(`SELECT (SELECT cost_total FROM invoice_items WHERE id = ?1) AS whole,
           (SELECT SUM(cost_total) FROM invoice_items WHERE id = ?1 OR return_of = ?1) AS left`, item.id);
         run(`INSERT INTO invoice_items (invoice_id, product_id, description, pricing, width, height, size_unit, qty, unit_price,
-          min_charge, amount, cost_total, discount, return_of, returned_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          min_charge, amount, cost_total, discount, return_of, returned_at, group_name) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         id, item.product_id, item.description, item.pricing, item.width, item.height, item.size_unit, -qty, item.unit_price,
-        item.min_charge, -amount, -(all ? cost.left : Math.round((cost.whole * qty) / item.qty)), -discount, item.id, now());
+        item.min_charge, -amount, -(all ? cost.left : Math.round((cost.whole * qty) / item.qty)), -discount, item.id, now(), item.group_name);
         // Only goods that are counted themselves go back. Paper used for a printout does not.
         const goods = item.product_id && get('SELECT id FROM materials WHERE product_id = ?', item.product_id);
         if (goods) {
@@ -526,17 +535,42 @@ export function createApp(dataDir, {
       run('INSERT INTO barcodes VALUES (?,?)', String(n), id);
       return { code: String(n) };
     }),
+    'POST /combos': ({ b }) => tx(() => {
+      const id = rowId(b.id);
+      const name = text(b.name, 'Combo name', { required: true, max: 100 });
+      if (!Array.isArray(b.items) || !b.items.length || b.items.length > 20) fail('Add between 1 and 20 parts');
+      if (get('SELECT 1 FROM combos WHERE name = ? COLLATE NOCASE AND id != ?', name, id ?? 0)) fail('There is already a combo with that name');
+      const parts = b.items.map((i) => ({
+        product: get('SELECT id FROM products WHERE id = ? AND active = 1', rowId(i?.product_id)) || fail('Item not found'),
+        qty: number(i.qty, 'Quantity', { positive: true }),
+      }));
+      let comboId = id;
+      if (id) {
+        if (!get('SELECT 1 FROM combos WHERE id = ?', id)) fail('Combo not found', 404);
+        run('UPDATE combos SET name = ? WHERE id = ?', name, id);
+        run('DELETE FROM combo_items WHERE combo_id = ?', id);
+      } else comboId = run('INSERT INTO combos (name) VALUES (?)', name).lastInsertRowid;
+      for (const p of parts) run('INSERT INTO combo_items VALUES (?,?,?)', comboId, p.product.id, p.qty);
+      return { id: comboId };
+    }),
+    'DELETE /combos/:id': ({ id }) => tx(() => {
+      run('DELETE FROM combo_items WHERE combo_id = ?', id);
+      run('DELETE FROM combos WHERE id = ?', id);
+      return { ok: true };
+    }),
     'POST /categories': ({ b }) => tx(() => {
       const id = rowId(b.id);
       const name = text(b.name, 'Category name', { required: true, max: 60 });
       if (name.toLowerCase() === 'all') fail('"All" is already used for showing every product');
       if (get('SELECT 1 FROM categories WHERE name = ? AND id != ?', name, id ?? 0)) fail('That category already exists');
+      const section = b.section == null ? null : oneOf(b.section, ['print', 'goods'], 'Section');
       if (id) {
         const old = get('SELECT name FROM categories WHERE id = ?', id) || fail('Category not found', 404);
         run('UPDATE categories SET name = ? WHERE id = ?', name, id);
+        if (section) run('UPDATE categories SET section = ? WHERE id = ?', section, id);
         run('UPDATE products SET category = ? WHERE category = ?', name, old.name);
       } else {
-        run('INSERT INTO categories (name, sort) SELECT ?, COALESCE(MAX(sort),0) + 1 FROM categories', name);
+        run('INSERT INTO categories (name, sort, section) SELECT ?, COALESCE(MAX(sort),0) + 1, ? FROM categories', name, section ?? 'print');
       }
       return { ok: true };
     }),
@@ -565,7 +599,7 @@ export function createApp(dataDir, {
             : get('SELECT 1 FROM products WHERE name = ? COLLATE NOCASE AND active = 1', text(r.name, 'Name', { required: true }));
           if (known) { skipped += 1; return; }
           const category = text(r.category, 'Category', { required: true, max: 60 });
-          run('INSERT OR IGNORE INTO categories (name, sort) SELECT ?, COALESCE(MAX(sort),0) + 1 FROM categories', category);
+          run("INSERT OR IGNORE INTO categories (name, sort, section) SELECT ?, COALESCE(MAX(sort),0) + 1, 'goods' FROM categories", category);
           saveProduct({ ...r, id: null, category, pricing: 'unit', own_stock: true, barcodes: r.barcode ? [String(r.barcode)] : [] }, user);
           added += 1;
         } catch (e) {

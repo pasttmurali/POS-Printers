@@ -12,10 +12,16 @@ Printing shop-க்கான billing system. Internet தேவையில்�
 
 வேலை முடியும் வரை `start.bat`-இன் கருப்பு window-ஐ மூட வேண்டாம். Node.js 24 அல்லது அதற்கு மேல் தேவை.
 
+## Printing மற்றும் Shop items
+
+- New bill-ல் மேலே **Printing | Shop items** என்று இரண்டு பகுதி. ஒவ்வொன்றுக்கும் தனி category-கள். Search செய்தால் இரண்டிலும் தேடும்.
+- Category எந்தப் பகுதி என்பதை Edit categories-ல் மாற்றலாம்.
+- **Combo:** புத்தகம், sticker, bookmark போன்ற வேலையின் பாகங்களை (print, cutting...) ஒரே தடவையில் bill-ல் சேர்க்கும். Products > Combos-ல் உருவாக்கவும். Bill-ல் ஒவ்வொரு பாகத்தின் எண்ணிக்கை, விலையையும் மாற்றலாம்.
+
 ## Barcode scanner, புத்தகங்கள், பேனைகள்
 
 - USB அல்லது Bluetooth scanner எதுவும் வேலை செய்யும்: keyboard mode-ல், code-க்குப் பிறகு Enter அனுப்பும்படி இருக்க வேண்டும் (பெரும்பாலும் அப்படியே வரும்).
-- **Scanner இல்லாதபோது:** இடது பக்கம் கீழே Camera scan. Laptop camera முன் barcode-ஐ 15-20 cm தூரத்தில் பிடிக்கவும். Scanner வாங்கியதும்
+- **Scanner இல்லாதபோது:** இடது பக்கம் கீழே Camera scan. Laptop camera முன் barcode-ஐ சிவப்புப் பெட்டி நிறையும் அளவுக்குக் கிட்டே பிடிக்கவும். Scanner வாங்கியதும்
   USB-ல் குத்தினால் போதும்; எதையும் மாற்ற வேண்டாம். Camera படிக்கும் library: zxing-wasm 3.1.9 (`public\zxing`).
 - **Bill:** New bill-ல் scan செய்தால் item சேரும். மீண்டும் scan செய்தால் ஒன்று கூடும். 12 வேண்டுமானால் `12*` type செய்து scan செய்யவும்.
 - **புதிய item:** தெரியாத barcode-ஐ scan செய்தால் admin-க்கு "New item" திறக்கும்.

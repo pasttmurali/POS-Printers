@@ -168,6 +168,30 @@ function closeCamera() {
   render(box, '');
   $('#cam')?.setAttribute('aria-pressed', 'false');
 }
+// Laptop cameras are soft up close, so thin bars run together. Enlarging and sharpening the middle of the picture
+// separates them again.
+function sharpened(video, canvas, draw) {
+  const w = video.videoWidth * 0.8;
+  const h = video.videoHeight * 0.5;
+  const scale = Math.min(3, Math.max(1, 1920 / w));
+  canvas.width = Math.round(w * scale);
+  canvas.height = Math.round(h * scale);
+  const grab = (filter) => {
+    draw.filter = filter;
+    draw.drawImage(video, video.videoWidth * 0.1, video.videoHeight * 0.25, w, h, 0, 0, canvas.width, canvas.height);
+    return draw.getImageData(0, 0, canvas.width, canvas.height);
+  };
+  const soft = grab(`grayscale(1) blur(${1.3 * scale}px)`).data;
+  const image = grab('grayscale(1)');
+  const { data } = image; // clamps to 0-255 by itself
+  for (let i = 0; i < data.length; i += 4) {
+    const v = data[i] + 2.5 * (data[i] - soft[i]);
+    data[i] = v;
+    data[i + 1] = v;
+    data[i + 2] = v;
+  }
+  return image;
+}
 async function openCamera(deviceId = localStorage.getItem('camera')) {
   closeCamera();
   if (!navigator.mediaDevices?.getUserMedia) throw new Error('The camera works only on the computer that runs the POS');
@@ -189,7 +213,8 @@ async function openCamera(deviceId = localStorage.getItem('camera')) {
   const found = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
   const box = $('#camera');
   render(box, h`<div class="cam-head"><b>Camera scan</b><button class="x" aria-label="Close camera">×</button></div>
-    <div class="cam-view"><video muted playsinline></video></div><p id="cam-text" role="status">Hold the barcode flat, 15 to 20 cm away</p>
+    <div class="cam-view"><video muted playsinline></video></div><p id="cam-text" role="status">Hold the barcode flat. Move it closer until it fills the red box.</p>
+    <p class="muted" id="cam-size"></p>
     ${found.length > 1 && h`<select aria-label="Camera">${options(Object.fromEntries(found.map((d, n) => [d.deviceId, d.label || `Camera ${n + 1}`])), using)}</select>`}`);
   $('.x', box).onclick = closeCamera;
   if ($('select', box)) $('select', box).onchange = (e) => { localStorage.setItem('camera', e.target.value); act(null, () => openCamera(e.target.value)); };
@@ -199,33 +224,46 @@ async function openCamera(deviceId = localStorage.getItem('camera')) {
   const video = $('video', box);
   video.srcObject = stream;
   await video.play();
+  $('#cam-size').textContent = `Camera picture: ${video.videoWidth} × ${video.videoHeight}`;
 
   const canvas = document.createElement('canvas');
   const draw = canvas.getContext('2d', { willReadFrequently: true });
-  let last = ''; // read in the frame before
+  let last = ''; // read once, waiting for a second look
+  let lastTime = 0;
+  let turn = 0;
+  let quiet = Date.now(); // when something was last read
   let taken = ''; // already sent; counts again only after it has left the picture
   let seen = 0;
   const look = async () => {
     if (!running) return;
     if (video.videoWidth) {
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      draw.drawImage(video, 0, 0);
-      const [hit] = await zxing.readBarcodes(draw.getImageData(0, 0, canvas.width, canvas.height), {
+      let picture;
+      turn += 1;
+      if (turn % 2) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        draw.drawImage(video, 0, 0);
+        picture = draw.getImageData(0, 0, canvas.width, canvas.height);
+      } else picture = sharpened(video, canvas, draw);
+      const [hit] = await zxing.readBarcodes(picture, {
         formats: ['EAN13', 'EAN8', 'UPCA', 'UPCE', 'Code128', 'Code39'], tryHarder: true, maxNumberOfSymbols: 1 });
       if (!running) return;
       const code = hit?.isValid && hit.text.length >= 6 ? hit.text : '';
       if (code && code === taken) seen = Date.now();
       else if (taken && Date.now() - seen > 1000) taken = '';
-      // The same code in two frames running, so a blurred picture cannot give a wrong number.
-      if (code && code === last && code !== taken) {
+      // The same code must be read twice within 2 seconds, so a blurred picture cannot give a wrong number.
+      if (code && code === last && Date.now() - lastTime < 2000 && code !== taken) {
         taken = code;
         seen = Date.now();
         const used = takeScan(code, '');
         if (used) beep(1200, 0.1);
         $('#cam-text').textContent = used ? `Read: ${code}. Take it away before the next one.` : `Read ${code}, but this screen does not use barcodes`;
       }
-      last = code;
+      if (code) { last = code; lastTime = Date.now(); quiet = lastTime; }
+      if (Date.now() - quiet > 6000) {
+        quiet = Date.now();
+        $('#cam-text').textContent = 'Not read yet. Fill the red box, keep still and use good light. Or type the number under the bars and press Enter.';
+      }
     }
     setTimeout(look, 120);
   };
@@ -257,7 +295,7 @@ async function quickItem(code, onSaved, askStock = true) {
 // ---------- start, login ----------
 async function start() {
   const s = await api('GET', '/state');
-  Object.assign(state, { itemDiscount: s.itemDiscount, returns: s.returns, camera: s.camera, user: s.user, settings: s.settings, version: s.version, license: s.license || { status: 'active', until: '-', daysLeft: 999 }, support: s.support });
+  Object.assign(state, { itemDiscount: s.itemDiscount, returns: s.returns, camera: s.camera, sections: s.sections, user: s.user, settings: s.settings, version: s.version, license: s.license || { status: 'active', until: '-', daysLeft: 999 }, support: s.support });
   document.title = `${s.settings.shop_name} POS`;
   if (s.user) { if (state.view !== 'pos' && !isAdmin()) state.view = 'pos'; return shell(); }
   const setup = s.needsSetup;
@@ -385,6 +423,8 @@ const newCart = () => ({
 });
 let cart = newCart();
 let category = 'All';
+const SECTIONS = { print: 'Printing', goods: 'Shop items' };
+let section = localStorage.getItem('section') === 'goods' ? 'goods' : 'print';
 
 function autoPrice(item) {
   if (item.product && !item.manual) item.unit_price = tierPrice(item.product, billableQty(item));
@@ -392,7 +432,7 @@ function autoPrice(item) {
 // Adds without moving the cursor to the quantity, so the next item can be scanned straight away.
 function addScanned(product, count) {
   if (product.pricing === 'sqft') return addProduct(product);
-  let item = cart.items.find((i) => i.product?.id === product.id && i.description === product.name);
+  let item = cart.items.find((i) => i.product?.id === product.id && i.description === product.name && !i.group);
   if (item) item.qty += count;
   else {
     item = { product, description: product.name, pricing: 'unit', qty: count, unit_price: product.price, min_charge: product.min_charge, discount_pct: product.discount_pct || 0 };
@@ -427,7 +467,7 @@ async function billScan(code, before) {
   });
 }
 function addProduct(product) {
-  const same = product.pricing === 'unit' && cart.items.find((i) => i.product?.id === product.id && i.description === product.name);
+  const same = product.pricing === 'unit' && cart.items.find((i) => i.product?.id === product.id && i.description === product.name && !i.group);
   if (same) same.qty += 1;
   else {
     cart.items.push({
@@ -442,17 +482,38 @@ function addProduct(product) {
   field.focus();
   field.select();
 }
+// Adds every part of a job (printing, cutting...) as its own line, under the name of the job.
+function addCombo(combo) {
+  const first = cart.items.length;
+  for (const part of combo.items) {
+    const product = state.products.find((p) => p.id === part.product_id);
+    if (!product) continue;
+    const item = {
+      product, description: product.name, pricing: product.pricing, qty: part.qty, width: 1, height: 1, size_unit: 'ft', group: combo.name,
+      unit_price: product.price, min_charge: product.min_charge, discount_pct: product.discount_pct || 0,
+    };
+    cart.items.push(item);
+    autoPrice(item);
+  }
+  drawLines();
+  const rows = $$('.line', $('.lines'));
+  rows.slice(first).forEach((r) => r.classList.add('fresh'));
+  const field = rows[first]?.querySelector('[data-f=qty], [data-f=width]');
+  field?.focus();
+  field?.select();
+}
 const subtotal = () => cart.items.reduce((s, i) => s + lineAmount(i), 0);
 const total = () => subtotal() - cart.discount;
 // Until someone types an amount: a counter sale is paid in full, a job has no advance yet.
 const received = () => cart.received ?? (cart.job ? 0 : total());
 
 async function viewPos(main) {
-  const [products, customers, categories] = await Promise.all([api('GET', '/products'), api('GET', '/customers'), api('GET', '/categories')]);
+  const [products, customers, categories, combos] = await Promise.all([api('GET', '/products'), api('GET', '/customers'), api('GET', '/categories'),
+    state.sections ? api('GET', '/combos') : []]);
   Object.assign(state, { products, customers });
   main.className = 'pos';
   render(main, h`<section class="catalog"><input id="find" type="search" placeholder="Scan a barcode, or search (F2)" aria-label="Search product">
-      <div class="cats"></div><div class="grid"></div></section>
+      <div class="sections"></div><div class="cats"></div><div class="grid"></div></section>
     <section class="bill"><div class="bill-head"><h1>${cart.fromQuote ? 'Bill from quotation' : 'New bill'}</h1>
       <button class="btn small" id="clear">Clear</button></div>
       <div class="lines"></div>
@@ -477,18 +538,26 @@ async function viewPos(main) {
 
   const find = $('#find');
   const SHOWN = 60;
+  const sectionOf = Object.fromEntries(categories.map((c) => [c.name, c.section]));
+  const inSection = (p) => !state.sections || sectionOf[p.category] === section;
   const matches = () => {
     const words = find.value.replace(/^\s*\d+\s*\*/, '').toLowerCase().split(/\s+/).filter(Boolean);
-    return state.products.filter((p) => (category === 'All' || p.category === category || words.length)
+    // Searching looks through everything; the section and category only narrow the list when nothing is typed.
+    return state.products.filter((p) => (words.length || (category === 'All' ? inSection(p) : p.category === category))
       && words.every((w) => p.name.toLowerCase().includes(w) || (p.barcodes || []).some((c) => c.toLowerCase().includes(w))));
   };
   function drawProducts() {
-    const cats = ['All', ...categories.map((c) => c.name)];
+    const cats = ['All', ...categories.filter((c) => !state.sections || c.section === section).map((c) => c.name)];
     if (!cats.includes(category)) category = 'All';
+    render($('.sections'), state.sections && Object.entries(SECTIONS).map(([k, v]) => h`<button data-section="${k}" aria-pressed="${k === section}">${v}</button>`));
     render($('.cats'), [...cats.map((c) => h`<button data-cat="${c}" aria-pressed="${c === category}">${c}</button>`),
-      isAdmin() && h`<button class="manage" data-manage>Edit categories</button>`]);
+      isAdmin() && h`<button class="manage" data-manage>Edit categories</button>`,
+      isAdmin() && state.sections && section === 'print' && h`<button class="manage" data-combos>Edit combos</button>`]);
     const found = matches();
-    render($('.grid'), [...found.slice(0, SHOWN).map((p) => h`<button class="product" data-id="${p.id}"><b>${p.name}</b><span>${money(p.price)}${p.pricing === 'sqft' && ' / sq.ft'}${p.discount_pct > 0 && ` (${p.discount_pct}% off)`}</span></button>`),
+    const typed = find.value.replace(/^\s*\d+\s*\*/, '').trim();
+    const shownCombos = state.sections && section === 'print' && category === 'All' && !typed ? combos.filter((c) => c.items.length) : [];
+    render($('.grid'), [...shownCombos.map((c) => h`<button class="product combo" data-combo="${c.id}"><b>${c.name}</b><span>${c.items.map((i) => state.products.find((p) => p.id === i.product_id)?.name).filter(Boolean).join(' + ')}</span></button>`),
+      ...found.slice(0, SHOWN).map((p) => h`<button class="product" data-id="${p.id}"><b>${p.name}</b><span>${money(p.price)}${p.pricing === 'sqft' && ' / sq.ft'}${p.discount_pct > 0 && ` (${p.discount_pct}% off)`}</span></button>`),
     h`<button class="product custom" data-id="custom"><b>Custom item</b><span>Type name and price</span></button>`,
     found.length > SHOWN && h`<p class="muted more">Showing ${SHOWN} of ${found.length}. Scan or search to find the others.</p>`]);
   }
@@ -504,9 +573,21 @@ async function viewPos(main) {
   };
   $('.cats').onclick = (e) => {
     if (e.target.closest('[data-manage]')) return act(null, manageCategories);
+    if (e.target.closest('[data-combos]')) return act(null, manageCombos);
     const b = e.target.closest('[data-cat]'); if (b) { category = b.dataset.cat; find.value = ''; drawProducts(); }
   };
+  $('.sections').onclick = (e) => {
+    const b = e.target.closest('[data-section]');
+    if (!b) return;
+    section = b.dataset.section;
+    localStorage.setItem('section', section);
+    category = 'All';
+    find.value = '';
+    drawProducts();
+  };
   $('.grid').onclick = (e) => {
+    const c = e.target.closest('[data-combo]');
+    if (c) return addCombo(combos.find((x) => x.id === Number(c.dataset.combo)));
     const b = e.target.closest('[data-id]');
     if (!b) return;
     if (b.dataset.id !== 'custom') return addProduct(state.products.find((p) => p.id === Number(b.dataset.id)));
@@ -604,6 +685,7 @@ function bulkHint(i) {
 }
 function drawLines() {
   render($('.lines'), cart.items.length ? cart.items.map((i, n) => h`<div class="line" data-i="${n}">
+    ${i.group !== (cart.items[n - 1]?.group || '') && (i.group || n > 0) && h`<div class="line-group">${i.group || 'Other items'}</div>`}
     <div class="line-top"><input data-f="description" value="${i.description}" placeholder="Item name" aria-label="Item name"><span class="amt"></span>
       <button class="x" data-remove aria-label="Remove item">×</button></div>
     <div class="line-row">${i.pricing === 'sqft' && h`<input data-f="width" inputmode="decimal" value="${i.width}" aria-label="Width"> ×
@@ -656,7 +738,7 @@ async function saveBill(kind, print = true) {
     payment: kind === 'sale' ? { amount: Math.min(got, t), method: cart.method } : null,
     from_quote: kind === 'sale' ? cart.fromQuote : null,
     items: cart.items.map((i) => ({
-      product_id: i.product?.id, description: i.description, qty: i.qty, unit_price: i.unit_price, discount_pct: i.discount_pct || 0, discount: i.discount_pct ? 0 : i.discount || 0,
+      product_id: i.product?.id, description: i.description, group_name: i.group || '', qty: i.qty, unit_price: i.unit_price, discount_pct: i.discount_pct || 0, discount: i.discount_pct ? 0 : i.discount || 0,
       ...(i.pricing === 'sqft' && { width: i.width, height: i.height, size_unit: i.size_unit }),
     })),
   });
@@ -675,7 +757,7 @@ async function copyToCart(bill) {
     items: bill.items.filter((i) => i.return_of == null).map((i) => {
       const product = products.find((p) => p.id === i.product_id && p.pricing === i.pricing) || null;
       const item = {
-        product, description: i.description, pricing: i.pricing, qty: i.qty, unit_price: i.unit_price, manual: true,
+        product, description: i.description, group: i.group_name || '', pricing: i.pricing, qty: i.qty, unit_price: i.unit_price, manual: true,
         min_charge: product?.min_charge || 0, width: i.width, height: i.height, size_unit: i.size_unit,
         discount_pct: i.discount_pct, discount: i.discount,
       };
@@ -689,6 +771,8 @@ async function copyToCart(bill) {
 }
 
 // ---------- printing ----------
+// The name of a job is shown once above its lines on a bill.
+const groupRow = (rows, n) => rows[n].group_name !== (rows[n - 1]?.group_name || '') && (rows[n].group_name || n > 0) && h`<tr><td colspan="4"><b>${rows[n].group_name || 'Other items'}</b></td></tr>`;
 const sizeText = (i) => (i.pricing === 'sqft' ? `${qtyText(i.width)} × ${qtyText(i.height)} ${i.size_unit}` : '');
 
 function printBill(b, ticket = false) {
@@ -705,7 +789,7 @@ function printBill(b, ticket = false) {
     ${b.due_date && h`<div><b>Due date: ${b.due_date}</b></div>`}
     ${b.notes && h`<div>Notes: ${b.notes}</div>`}
     <table><thead><tr><th>Item</th><th class="n">Qty</th>${!ticket && h`<th class="n">Amount</th>`}</tr></thead>
-    <tbody>${lines.map((i) => h`<tr><td>${i.return_of != null && h`<b>Returned:</b> `}${i.description}<div class="muted">${sizeText(i)}
+    <tbody>${lines.map((i, n) => h`${groupRow(lines, n)}<tr><td>${i.return_of != null && h`<b>Returned:</b> `}${i.description}<div class="muted">${sizeText(i)}
       ${!ticket && ` @ ${amount(i.unit_price)}${i.pricing === 'sqft' ? ' / sq.ft' : ''}`}</div>
       ${!ticket && i.discount > 0 && h`<div class="muted">Discount ${i.discount_pct > 0 && `${i.discount_pct}% `}-${amount(i.discount)}</div>`}</td>
       <td class="n">${qtyText(i.qty)}</td>${!ticket && h`<td class="n">${amount(i.amount)}</td>`}</tr>`)}</tbody></table>
@@ -849,7 +933,7 @@ async function showBill(id) {
       ${b.due_date && h`<div>Due date: ${b.due_date}</div>`}${b.notes && h`<div>Notes: ${b.notes}</div>`}
       ${!!b.voided && h`<div class="owe">Cancelled: ${b.void_reason}</div>`}</div>
     <div class="table-wrap" style="margin:0"><table><thead><tr><th>Item</th><th class="n">Qty</th><th class="n">Price</th><th class="n">Amount</th></tr></thead>
-      <tbody>${b.items.map((i) => h`<tr><td>${i.return_of != null && h`<b class="owe">Returned ${i.returned_at.slice(0, 10)}:</b> `}${i.description}<div class="muted">${sizeText(i)}${i.discount > 0 && ` Discount ${i.discount_pct > 0 ? `${i.discount_pct}% ` : ''}-${amount(i.discount)}`}</div></td><td class="n">${qtyText(i.qty)}</td>
+      <tbody>${b.items.map((i, n) => h`${groupRow(b.items, n)}<tr><td>${i.return_of != null && h`<b class="owe">Returned ${i.returned_at.slice(0, 10)}:</b> `}${i.description}<div class="muted">${sizeText(i)}${i.discount > 0 && ` Discount ${i.discount_pct > 0 ? `${i.discount_pct}% ` : ''}-${amount(i.discount)}`}</div></td><td class="n">${qtyText(i.qty)}</td>
         <td class="n">${amount(i.unit_price)}</td><td class="n">${amount(i.amount)}</td></tr>`)}</tbody></table></div>
     <div>${b.discount > 0 && h`<div class="sum"><span>Discount</span><span>-${amount(b.discount)}</span></div>`}
       <div class="sum total"><span>Total</span><span>${money(b.total)}</span></div>
@@ -1192,10 +1276,12 @@ async function manageCategories() {
       <button type="button" class="btn small" data-move="-1" ${n === 0 ? 'disabled' : ''} aria-label="Move ${c.name} up">↑</button>
       <button type="button" class="btn small" data-move="1" ${n === rows.length - 1 ? 'disabled' : ''} aria-label="Move ${c.name} down">↓</button>
       <input name="name" value="${c.name}" required maxlength="60" aria-label="Category name">
+      ${state.sections && h`<select name="section" style="width:auto" aria-label="Section of ${c.name}">${options(SECTIONS, c.section)}</select>`}
       <span class="muted">${c.products} products</span>
       <button class="btn small">Rename</button>
       <button type="button" class="btn small danger" data-del ${c.products ? 'disabled title="Move or remove its products first"' : ''}>Delete</button></form>`)}
     <form class="cat-row" id="cat-add"><input name="name" required maxlength="60" placeholder="New category name" aria-label="New category name">
+      ${state.sections && h`<select name="section" style="width:auto" aria-label="Section of the new category">${options(SECTIONS, section)}</select>`}
       <button class="btn primary">Add category</button></form>
     <p class="muted" style="margin:0">A category can be deleted when it has no products.</p>`);
   dialog.addEventListener('close', () => { if (state.user) refresh(); }, { once: true, signal: categoryDialog() });
@@ -1206,10 +1292,10 @@ async function manageCategories() {
       e.preventDefault();
       const name = form.elements.name.value.trim();
       save(e.submitter, async () => {
-        await api('POST', '/categories', { id, name });
+        await api('POST', '/categories', { id, name, ...(form.elements.section && { section: form.elements.section.value }) });
         // Keep the renamed category selected on the New bill screen.
         if (id && category === rows.find((c) => c.id === id).name) category = name;
-      }, id ? 'Category renamed' : 'Category added');
+      }, id ? 'Category saved' : 'Category added');
     };
     $$('[data-move]', form).forEach((b) => {
       b.onclick = () => {
@@ -1219,8 +1305,51 @@ async function manageCategories() {
         save(b, () => api('POST', '/categories/order', { ids }), 'Order changed');
       };
     });
+    // Moving a category between Printing and Shop items saves straight away.
+    if (id && form.elements.section) form.elements.section.onchange = () => form.requestSubmit();
     const del = $('[data-del]', form);
     if (del) del.onclick = () => { if (confirm('Delete this category?')) save(del, () => api('DELETE', `/categories/${id}`), 'Category deleted'); };
+  }
+}
+// ---------- combos ----------
+async function manageCombos() {
+  const [rows, products] = await Promise.all([api('GET', '/combos'), api('GET', '/products')]);
+  const name = (id) => products.find((p) => p.id === id)?.name;
+  openDialog('Combos', h`<p class="muted" style="margin:0">A combo puts all the parts of one kind of job on the bill with one tap, for example
+      a bookmark = printing + cutting. On the bill you can still change the quantity or price of every part.</p>
+    ${rows.map((c) => h`<div class="cat-row"><b style="flex:1">${c.name}</b><span class="muted" style="white-space:normal">${c.items.map((i) => `${name(i.product_id)} × ${qtyText(i.qty)}`).join(' + ')}</span>
+      <button class="btn small" data-edit="${c.id}">Edit</button></div>`)}
+    ${!rows.length && h`<p class="muted" style="margin:0">No combos yet.</p>`}
+    <div><button class="btn primary" id="new-combo">New combo</button></div>`);
+  const form = (c) => comboForm(c, products);
+  $('#new-combo', dialog).onclick = () => form({ items: [{}, {}] });
+  $$('[data-edit]', dialog).forEach((b) => { b.onclick = () => form(rows.find((c) => c.id === Number(b.dataset.edit))); });
+}
+async function comboForm(c, products) {
+  const categories = await api('GET', '/categories');
+  const printing = new Set(categories.filter((k) => k.section === 'print').map((k) => k.name));
+  const part = (i = {}) => h`<div class="two part"><label>Item<select data-product><option value="">Choose an item</option>
+      ${products.filter((p) => printing.has(p.category) || p.id === i.product_id).map((p) => h`<option value="${p.id}" ${p.id === i.product_id ? 'selected' : ''}>${p.name}</option>`)}</select></label>
+    <label>Quantity (change it on the bill)<input data-qty inputmode="decimal" value="${i.qty ?? 1}"></label></div>`;
+  const back = async () => { if (state.view === 'pos') refresh(); await manageCombos(); return 'keep'; };
+  openForm(c.id ? 'Edit combo' : 'New combo', h`<label>Name of the job<input name="name" required maxlength="100" value="${c.name}" placeholder="Bookmark, Sticker, Book printing"></label>
+    <p class="muted" style="margin:0">Add each part of the job: the printing, the cutting, binding. Leave a part empty to skip it.</p>
+    <div id="parts">${[...c.items, {}].map(part)}</div>
+    <div><button type="button" class="btn small" id="more-part">Add another part</button>
+      ${c.id && h`<button type="button" class="btn small danger" id="del-combo">Delete combo</button>`}</div>`, async (v, el) => {
+    const items = $$('.part', el).map((r) => ({ product_id: Number($('[data-product]', r).value), qty: num($('[data-qty]', r).value) })).filter((i) => i.product_id);
+    if (items.some((i) => !(i.qty > 0))) throw new Error('Each part needs a quantity');
+    if (!items.length) throw new Error('Choose at least one item');
+    await api('POST', '/combos', { id: c.id, name: v.name, items });
+    toast('Combo saved');
+    dialog.close();
+    return back();
+  });
+  $('#more-part').onclick = () => $('#parts').insertAdjacentHTML('beforeend', esc(part()));
+  if (c.id) {
+    $('#del-combo').onclick = (e) => {
+      if (confirm(`Delete the combo ${c.name}? Old bills are not changed.`)) act(e.target, async () => { await api('DELETE', `/combos/${c.id}`); dialog.close(); await back(); });
+    };
   }
 }
 // The dialog is redrawn after each change; only its latest close listener should stay.
@@ -1240,7 +1369,7 @@ async function viewProducts(main) {
   rows.sort((a, b) => names.indexOf(a.category) - names.indexOf(b.category) || a.id - b.id);
   render(main, h`<div class="head"><h1>Products and prices</h1><input type="search" id="q" placeholder="Scan or search" value="${productFilter.q}" aria-label="Search products">
       <select id="category" aria-label="Category">${options(Object.fromEntries(['All', ...names].map((n) => [n, n === 'All' ? 'All categories' : n])), productFilter.category)}</select>
-      <button class="btn" id="cats">Edit categories</button><button class="btn" id="import">Import from Excel</button>${state.returns && h`<button class="btn" id="stickers">Print stickers</button>`}<button class="btn primary" id="add">Add product</button></div>
+      <button class="btn" id="cats">Edit categories</button><button class="btn" id="import">Import from Excel</button>${state.sections && h`<button class="btn" id="combos">Combos</button>`}${state.returns && h`<button class="btn" id="stickers">Print stickers</button>`}<button class="btn primary" id="add">Add product</button></div>
     <div id="list"></div>`);
   const draw = () => {
     const words = productFilter.q.toLowerCase().split(/\s+/).filter(Boolean);
@@ -1308,6 +1437,7 @@ async function viewProducts(main) {
   };
   $('#cats', main).onclick = (e) => act(e.target, manageCategories);
   $('#import', main).onclick = importItems;
+  if (state.sections) $('#combos', main).onclick = (e) => act(e.target, manageCombos);
   if (state.returns) $('#stickers', main).onclick = (e) => act(e.target, () => stickers());
   $('#add', main).onclick = () => form();
   $('#list', main).onclick = (e) => { const r = e.target.closest('[data-edit]'); if (r) form(rows.find((p) => p.id === Number(r.dataset.edit))); };
