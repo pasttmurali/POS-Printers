@@ -15,6 +15,8 @@ const SELLER = JSON.parse(readFileSync(join(ROOT, 'seller.json'), 'utf8'));
 const STATUSES = ['pending', 'designing', 'printing', 'ready', 'delivered'];
 const METHODS = ['cash', 'card', 'bank'];
 const SESSION_MS = 14 * 3600 * 1000;
+const CODE_MS = 10 * 60 * 1000;
+const TRUST_DAYS = 30;
 
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -61,20 +63,38 @@ function date(v, label) {
   return v;
 }
 
-function hashPassword(password) {
+// A temporary password is valid for 3 days.
+export const TEMP_PASSWORD_MS = 3 * 24 * 3600 * 1000;
+const COMMON = new Set(['password', 'password1', 'password123', 'passw0rd', 'qwerty123', 'qwertyuiop', 'abc12345', 'abcd1234', 'admin123',
+  'admin1234', 'welcome1', 'welcome123', 'letmein1', 'iloveyou', 'changeme', 'changeme1', 'test1234', 'user1234', 'pos12345', 'shop1234', 'kadai123']);
+// Returns why a new password is too easy to guess, or '' when it is fine.
+export function weakPassword(password, username = '') {
+  const p = String(password);
+  const easy = 'That password is too easy to guess. Use a mix of letters and numbers that is hard to guess.';
+  const digits = '01234567890123456789';
+  if (p.length < 8) return 'The new password needs at least 8 characters';
+  if (COMMON.has(p.toLowerCase()) || /^(.)\1+$/.test(p)) return easy;
+  if (/^\d+$/.test(p) && (p.length < 10 || digits.includes(p) || [...digits].reverse().join('').includes(p))) return easy;
+  if (username && p.toLowerCase() === String(username).toLowerCase()) return 'The password cannot be the same as the username';
+  return '';
+}
+export function hashPassword(password) {
   if (typeof password !== 'string' || password.length < 6) fail('Password must have at least 6 characters');
   const salt = randomBytes(16);
   return `${salt.toString('hex')}:${scryptSync(password, salt, 32).toString('hex')}`;
 }
-function checkPassword(password, stored) {
+export function checkPassword(password, stored) {
   const [salt, hash] = stored.split(':').map((h) => Buffer.from(h, 'hex'));
   return timingSafeEqual(scryptSync(String(password), salt, 32), hash);
 }
 
 // findCloud is only passed when the real POS runs, so tests never write to someone's Google Drive.
 export function createApp(dataDir, {
-  findCloud = () => null, computerId = readComputerId(), publicKey = readPublicKey(), clock = today,
+  findCloud = () => null, computerId, publicKey = readPublicKey(), clock = today,
+  // Set by hosted.js when one server runs many shops: { license: () => status }. secure: the site is served over https.
+  hosted = null, secure = false,
 } = {}) {
+  computerId ??= hosted ? '-' : readComputerId();
   const db = openDb(dataDir);
   const get = (sql, ...a) => db.prepare(sql).get(...a);
   const all = (sql, ...a) => db.prepare(sql).all(...a);
@@ -271,7 +291,7 @@ export function createApp(dataDir, {
   // ---- license and help ----
   run("INSERT OR IGNORE INTO settings VALUES ('trial_start', ?)", clock());
   const setting = (key) => get('SELECT value FROM settings WHERE key = ?', key)?.value;
-  const license = () => licenseStatus({
+  const license = () => hosted ? hosted.license() : licenseStatus({
     license: readLicense(setting('license_key'), publicKey), computerId, trialStart: setting('trial_start'), today: clock(),
   });
   // Kept for the Help screen. Route names and messages only: no request data, so no customer details.
@@ -290,16 +310,72 @@ export function createApp(dataDir, {
     return code;
   }
 
-  function startSession(res, userId) {
+  function startSession(res, userId, extraCookies = []) {
     const token = randomBytes(32).toString('hex');
     run('DELETE FROM sessions WHERE expires < ?', Date.now());
     run('INSERT INTO sessions VALUES (?,?,?)', sha(token), userId, Date.now() + SESSION_MS);
-    res.setHeader('Set-Cookie', `pos=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}`);
+    res.setHeader('Set-Cookie', [`pos=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}${secure ? '; Secure' : ''}`, ...extraCookies]);
   }
+
+  // ---- login codes sent by email (online system only) ----
+  const mailOn = () => !!hosted?.mail && (hosted.emailCodes ? hosted.emailCodes() : true);
+  const trustName = `trust-${hosted?.slug || 'shop'}`;
+  const trustCookie = (token, seconds) => `${trustName}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${seconds}${secure ? '; Secure' : ''}`;
+  const trustedBy = (req, userId) => {
+    const token = new RegExp(`(?:^|;\\s*)${trustName}=([0-9a-f]{64})`).exec(req.headers.cookie || '')?.[1];
+    return !!token && !!get('SELECT 1 FROM trusted WHERE token_hash = ? AND user_id = ? AND expires > ?', sha(token), userId, Date.now());
+  };
+  const hideEmail = (e) => e.replace(/^(.)[^@]*(@.*)$/, '$1***$2');
+  const sentCodes = new Map();
+  const codeSecret = (token, code) => sha(`${token}:${code}`);
+  const LABELS = { login: 'Your login code', reset: 'Your password reset code' };
+
+  // Sends a 6-digit code to the user's own email. Returns what the browser needs to ask for it.
+  async function startChallenge(u, purpose) {
+    const recent = (sentCodes.get(u.id) || []).filter((t) => t > Date.now() - CODE_MS);
+    if (recent.length >= 8) fail('Too many codes were sent. Please wait a few minutes.', 429);
+    const token = randomBytes(24).toString('hex');
+    const code = String(randomInt(1000000)).padStart(6, '0');
+    run('DELETE FROM challenges WHERE expires < ?', Date.now());
+    run('INSERT INTO challenges (id, user_id, code_hash, expires, purpose) VALUES (?,?,?,?,?)', sha(token), u.id, codeSecret(token, code), Date.now() + CODE_MS, purpose);
+    const shop = settings().shop_name;
+    try {
+      await hosted.mail.send({
+        to: u.email, subject: `${shop}: ${LABELS[purpose].toLowerCase()} is ${code}`,
+        text: `${LABELS[purpose]} for ${shop} is ${code}\n\nIt works for 10 minutes. If you did not ask for it, ignore this email and do not tell the code to anyone.`,
+      });
+    } catch (e) {
+      run('DELETE FROM challenges WHERE id = ?', sha(token));
+      rememberError('send code', e);
+      fail('The code could not be sent. Please try again, or ask your seller.', 503);
+    }
+    recent.push(Date.now());
+    sentCodes.set(u.id, recent);
+    return { needCode: true, challenge: token, hint: hideEmail(u.email) };
+  }
+  // Checks the code. A wrong code counts as a try; after 5 tries the code is dead.
+  function checkChallenge(token, code, purpose, keep = false) {
+    const row = typeof token === 'string' ? get('SELECT * FROM challenges WHERE id = ? AND purpose = ?', sha(token), purpose) : null;
+    if (!row || row.expires < Date.now()) fail('This code has expired. Please start again.', 401);
+    const given = codeSecret(token, String(code ?? '').replace(/\s/g, ''));
+    const same = given.length === row.code_hash.length && timingSafeEqual(Buffer.from(given), Buffer.from(row.code_hash));
+    if (!same) {
+      if (row.tries + 1 >= 5) { run('DELETE FROM challenges WHERE id = ?', row.id); fail('Too many wrong codes. Please start again.', 401); }
+      run('UPDATE challenges SET tries = tries + 1 WHERE id = ?', row.id);
+      fail('That code is not right', 401);
+    }
+    if (!keep) run('DELETE FROM challenges WHERE id = ?', row.id);
+    return row;
+  }
+  const emailOf = (v) => {
+    const e = text(v, 'Email', { max: 150 });
+    if (e && !/^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/.test(e)) fail('That email address does not look right');
+    return e;
+  };
   const tokenOf = (req) => /(?:^|;\s*)pos=([0-9a-f]{64})/.exec(req.headers.cookie || '')?.[1];
   function currentUser(req) {
     const token = tokenOf(req);
-    return token && get(`SELECT u.id, u.name, u.username, u.role FROM sessions s JOIN users u ON u.id = s.user_id
+    return token && get(`SELECT u.id, u.name, u.username, u.role, u.must_change FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ? AND s.expires > ? AND u.active = 1`, sha(token), Date.now());
   }
 
@@ -312,7 +388,7 @@ export function createApp(dataDir, {
   // Route key: "METHOD /path". Handlers return the JSON to send.
   const open = {
     'GET /state': ({ req }) => ({
-      needsSetup: !get('SELECT 1 FROM users LIMIT 1'), user: currentUser(req) || null, settings: settings(), version: VERSION, itemDiscount: true, returns: true, camera: true, sections: true,
+      needsSetup: !hosted && !get('SELECT 1 FROM users LIMIT 1'), hosted: !!hosted, mail: mailOn(), user: currentUser(req) || null, settings: settings(), version: VERSION, itemDiscount: true, returns: true, camera: true, sections: true, sectionList: currentUser(req) ? all('SELECT key, name FROM sections ORDER BY sort, rowid') : [],
       license: currentUser(req) ? license() : null, support: SELLER.whatsapp,
     }),
     'POST /setup': ({ b, res }) => {
@@ -347,7 +423,7 @@ export function createApp(dataDir, {
         return { recoveryCode: newRecoveryCode() };
       });
     },
-    'POST /login': ({ b, res }) => {
+    'POST /login': async ({ b, req, res }) => {
       const username = text(b.username, 'Username', { required: true, max: 50 });
       const key = username.toLowerCase();
       const f = failedLogins.get(key);
@@ -360,8 +436,47 @@ export function createApp(dataDir, {
         fail('Wrong username or password', 401);
       }
       failedLogins.delete(key);
+      if (u.must_change && u.temp_until && u.temp_until < Date.now()) fail('This temporary password has expired. Please ask for a new one.', 401);
+      // Online: a user with an email address needs the code sent there, unless this computer was trusted.
+      if (mailOn() && u.email && u.email_login && !trustedBy(req, u.id)) return await startChallenge(u, 'login');
       startSession(res, u.id);
       return { ok: true };
+    },
+    'POST /login/code': ({ b, req, res }) => {
+      if (!mailOn()) fail('Email codes are not in use', 400);
+      const row = checkChallenge(b.challenge, b.code, 'login');
+      const extra = [];
+      if (b.trust) {
+        const token = randomBytes(32).toString('hex');
+        run('DELETE FROM trusted WHERE expires < ?', Date.now());
+        run('INSERT INTO trusted VALUES (?,?,?)', sha(token), row.user_id, Date.now() + TRUST_DAYS * 86400000);
+        extra.push(trustCookie(token, TRUST_DAYS * 86400));
+      }
+      startSession(res, row.user_id, extra);
+      return { ok: true };
+    },
+    // Forgot password: the code goes to the email saved for that user. The answer looks the same whether or not the user exists.
+    'POST /forgot': async ({ b }) => {
+      if (!mailOn()) fail('This is not available. Please ask your seller for a new password.', 400);
+      const username = text(b.username, 'Username', { required: true, max: 50 });
+      const u = get("SELECT * FROM users WHERE username = ? AND active = 1 AND email != ''", username);
+      if (!u) return { needCode: true, challenge: randomBytes(24).toString('hex'), hint: '' };
+      return await startChallenge(u, 'reset');
+    },
+    'POST /forgot/verify': ({ b }) => {
+      if (!mailOn()) fail('This is not available', 400);
+      const row = typeof b.challenge === 'string' ? get("SELECT user_id FROM challenges WHERE id = ? AND purpose = 'reset'", sha(b.challenge)) : null;
+      const who = row && get('SELECT username FROM users WHERE id = ?', row.user_id);
+      // A password that is too easy is refused before the code is used up.
+      if (who) { const weak = weakPassword(b.password ?? '', who.username); if (weak) fail(weak); }
+      const done = checkChallenge(b.challenge, b.code, 'reset');
+      return tx(() => {
+        run('UPDATE users SET pass_hash = ?, must_change = 0, temp_until = 0 WHERE id = ?', hashPassword(b.password), done.user_id);
+        run('DELETE FROM sessions WHERE user_id = ?', done.user_id);
+        run('DELETE FROM trusted WHERE user_id = ?', done.user_id);
+        failedLogins.clear();
+        return { ok: true };
+      });
     },
   };
 
@@ -371,6 +486,18 @@ export function createApp(dataDir, {
       res.setHeader('Set-Cookie', 'pos=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
       return { ok: true };
     },
+    'POST /password': ({ b, req, user }) => tx(() => {
+      const row = get('SELECT pass_hash FROM users WHERE id = ?', user.id);
+      if (!checkPassword(b.current ?? '', row.pass_hash)) fail('The current password is wrong');
+      if (typeof b.password !== 'string') fail('The new password needs at least 8 characters');
+      if (b.password === b.current) fail('Choose a password that is different from the old one');
+      const weak = weakPassword(b.password, user.username);
+      if (weak) fail(weak);
+      run('UPDATE users SET pass_hash = ?, must_change = 0, temp_until = 0 WHERE id = ?', hashPassword(b.password), user.id);
+      // Any other place this user was logged in with the old password is logged out.
+      run('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?', user.id, sha(tokenOf(req)));
+      return { ok: true };
+    }),
     'GET /products': ({ user }) => {
       const group = (rows) => Map.groupBy(rows, (r) => r.product_id);
       const tiers = group(all('SELECT * FROM price_tiers ORDER BY min_qty'));
@@ -429,7 +556,7 @@ export function createApp(dataDir, {
         }));
     },
     'GET /help': () => ({
-      version: VERSION, computerId, license: license(), windows: release(), errors: recentErrors,
+      version: VERSION, computerId, license: license(), windows: hosted ? '-' : release(), errors: recentErrors,
       backup: lastBackup.error ? 'problem' : cloudFolder() ? 'Google Drive folder' : 'this computer only',
     }),
     'GET /invoices/:id': ({ id }) => invoice(id),
@@ -558,12 +685,33 @@ export function createApp(dataDir, {
       run('DELETE FROM combos WHERE id = ?', id);
       return { ok: true };
     }),
+    'GET /sections': () => all('SELECT s.key, s.name, COUNT(c.id) AS categories FROM sections s LEFT JOIN categories c ON c.section = s.key GROUP BY s.key ORDER BY s.sort, s.rowid'),
+    'POST /sections': ({ b }) => tx(() => {
+      const name = text(b.name, 'Section name', { required: true, max: 40 });
+      const key = typeof b.key === 'string' ? b.key : null;
+      if (get('SELECT 1 FROM sections WHERE name = ? AND key != ?', name, key ?? '')) fail('That section already exists');
+      if (key) {
+        if (!get('SELECT 1 FROM sections WHERE key = ?', key)) fail('Section not found', 404);
+        run('UPDATE sections SET name = ? WHERE key = ?', name, key);
+      } else {
+        run('INSERT INTO sections (key, name, sort) SELECT ?, ?, COALESCE(MAX(sort),0) + 1 FROM sections', `s${randomBytes(4).toString('hex')}`, name);
+      }
+      return { ok: true };
+    }),
+    // Printing and Shop items stay: combos and the Excel import use them.
+    'POST /sections/remove': ({ b }) => tx(() => {
+      const key = String(b.key);
+      if (['print', 'goods'].includes(key)) fail('Printing and Shop items cannot be deleted. You can rename them.');
+      if (get('SELECT 1 FROM categories WHERE section = ?', key)) fail('This section still has categories. Move or delete them first.');
+      run('DELETE FROM sections WHERE key = ?', key);
+      return { ok: true };
+    }),
     'POST /categories': ({ b }) => tx(() => {
       const id = rowId(b.id);
       const name = text(b.name, 'Category name', { required: true, max: 60 });
       if (name.toLowerCase() === 'all') fail('"All" is already used for showing every product');
       if (get('SELECT 1 FROM categories WHERE name = ? AND id != ?', name, id ?? 0)) fail('That category already exists');
-      const section = b.section == null ? null : oneOf(b.section, ['print', 'goods'], 'Section');
+      const section = b.section == null ? null : get('SELECT key FROM sections WHERE key = ?', String(b.section))?.key || fail('Section is not valid');
       if (id) {
         const old = get('SELECT name FROM categories WHERE id = ?', id) || fail('Category not found', 404);
         run('UPDATE categories SET name = ? WHERE id = ?', name, id);
@@ -684,7 +832,7 @@ export function createApp(dataDir, {
           GROUP BY x.product_id ORDER BY total DESC LIMIT 20`, ...r),
       };
     },
-    'GET /users': () => all('SELECT id, name, username, role, active FROM users ORDER BY id'),
+    'GET /users': () => all('SELECT id, name, username, role, active, email, email_login FROM users ORDER BY id'),
     'POST /users': ({ b, user }) => tx(() => {
       const id = rowId(b.id);
       const name = text(b.name, 'Name', { required: true, max: 100 });
@@ -692,15 +840,27 @@ export function createApp(dataDir, {
       const role = oneOf(b.role, ['admin', 'cashier'], 'Role');
       const active = b.active === false ? 0 : 1;
       if (get('SELECT 1 FROM users WHERE username = ? AND id != ?', username, id ?? 0)) fail('That username is already used');
+      // Email codes are online only. A user cannot change their own email: that would let a stolen password change it too.
+      const email = hosted ? emailOf(b.email) : '';
+      const emailLogin = email && b.email_login ? 1 : 0;
       if (id) {
         if (id === user.id && (role !== 'admin' || !active)) fail('You cannot remove your own admin access');
         run('UPDATE users SET name = ?, username = ?, role = ?, active = ? WHERE id = ?', name, username, role, active, id);
+        if (hosted && id !== user.id) {
+          const before = get('SELECT email, email_login FROM users WHERE id = ?', id);
+          run('UPDATE users SET email = ?, email_login = ? WHERE id = ?', email, emailLogin, id);
+          if (before.email !== email) run('DELETE FROM trusted WHERE user_id = ?', id);
+        }
         if (b.password) {
-          run('UPDATE users SET pass_hash = ? WHERE id = ?', hashPassword(b.password), id);
+          if (id !== user.id) run('DELETE FROM trusted WHERE user_id = ?', id);
+          const temporary = b.must_change && id !== user.id;
+          run('UPDATE users SET pass_hash = ?, must_change = ?, temp_until = ? WHERE id = ?', hashPassword(b.password), temporary ? 1 : 0,
+            temporary ? Date.now() + TEMP_PASSWORD_MS : 0, id);
           if (id !== user.id) run('DELETE FROM sessions WHERE user_id = ?', id);
         }
       } else {
-        run('INSERT INTO users (name, username, pass_hash, role) VALUES (?,?,?,?)', name, username, hashPassword(b.password), role);
+        run('INSERT INTO users (name, username, pass_hash, role, must_change, temp_until, email, email_login) VALUES (?,?,?,?,?,?,?,?)', name, username, hashPassword(b.password), role,
+          b.must_change ? 1 : 0, b.must_change ? Date.now() + TEMP_PASSWORD_MS : 0, email, emailLogin);
       }
       return { ok: true };
     }),
@@ -762,14 +922,18 @@ export function createApp(dataDir, {
     const id = /\/(\d+)(?=\/|$)/.exec(path)?.[1];
     const key = `${req.method} ${id ? path.replace(`/${id}`, '/:id') : path}`;
     const ctx = { req, res, q: url.searchParams, id: id && Number(id) };
+    // Online, the seller creates each shop, and a shop must never choose a folder on the server.
+    if (hosted && ['POST /setup', 'POST /license', 'POST /backup-folder'].includes(key)) fail('This is not used on the online POS', 403);
     let handler = open[key];
     if (!handler) {
       ctx.user = currentUser(req) || fail('Please log in', 401);
+      // With a temporary password nothing else works until the user has chosen their own.
+      if (ctx.user.must_change && !['POST /logout', 'POST /password'].includes(key)) fail('Choose your new password first', 403);
       if (admin[key] && ctx.user.role !== 'admin') fail('Only the admin can do this', 403);
       handler = staff[key] || admin[key] || fail('Not found', 404);
     }
     ctx.b = await readBody(req);
-    const result = handler(ctx);
+    const result = await handler(ctx);
     if (result === undefined) return;
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify(result));

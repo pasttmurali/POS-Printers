@@ -3,3 +3,5 @@ dist/
 seller/license-private.pem
 seller/licenses.csv
 seller/my-shop-key.txt
+hosted-data/
+hosted-test/

@@ -35,7 +35,8 @@ async function api(method, path, body) {
   let res;
   try {
     res = await fetch(`/api${path}`, {
-      method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body && JSON.stringify(body),
+      method, headers: { ...(body && { 'Content-Type': 'application/json' }), ...(/^\/(login|forgot)/.test(path) && body.shop && { 'X-Shop': body.shop }) },
+      body: body && JSON.stringify(body),
     });
   } catch {
     throw new Error('Cannot reach the POS. Check that the start window is still open.');
@@ -295,40 +296,126 @@ async function quickItem(code, onSaved, askStock = true) {
 // ---------- start, login ----------
 async function start() {
   const s = await api('GET', '/state');
-  Object.assign(state, { itemDiscount: s.itemDiscount, returns: s.returns, camera: s.camera, sections: s.sections, user: s.user, settings: s.settings, version: s.version, license: s.license || { status: 'active', until: '-', daysLeft: 999 }, support: s.support });
+  Object.assign(state, { itemDiscount: s.itemDiscount, returns: s.returns, camera: s.camera, sections: s.sections, hosted: s.hosted, mail: s.mail, user: s.user, settings: s.settings, version: s.version, license: s.license || { status: 'active', until: '-', daysLeft: 999 }, support: s.support });
+  state.chooseShop = s.chooseShop;
+  if (s.sectionList?.length) {
+    for (const k of Object.keys(SECTIONS)) delete SECTIONS[k];
+    for (const x of s.sectionList) SECTIONS[x.key] = x.name;
+    if (!SECTIONS[section]) section = 'print';
+  }
   document.title = `${s.settings.shop_name} POS`;
+  if (s.user?.must_change) return choosePassword();
   if (s.user) { if (state.view !== 'pos' && !isAdmin()) state.view = 'pos'; return shell(); }
   const setup = s.needsSetup;
   const dateText = new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
-  render($('#app'), h`<div class="login"><section class="sheet"><i class="dots c"></i><i class="dots m"></i><i class="dots y"></i>
-      <i class="crop tl"></i><i class="crop tr"></i><i class="crop bl"></i><i class="crop br"></i>
-      <p class="sheet-date">${dateText}</p>
-      <h1 class="plates"><span class="c"></span><span class="m" aria-hidden="true"></span><span class="y" aria-hidden="true"></span></h1>
-      <p class="sheet-contact">${!setup && [s.settings.address, s.settings.phone].filter(Boolean).join(' | ')}</p></section>
+  render($('#app'), h`<div class="login"><section class="sheet"><div class="ink-strip"></div>
+      <div class="sheet-body"><p class="sheet-date">${dateText}</p>
+        <h1 class="sheet-name"></h1>
+        <p class="sheet-line">Billing, stock and orders for your shop</p></div>
+      <p class="sheet-contact">${!setup && [s.settings.address, s.settings.phone].filter(Boolean).join('  |  ')}</p></section>
     <section class="entry"><form>
     <h2>${setup ? 'Set up your shop' : 'Log in'}</h2>
     ${setup && h`<p class="muted" style="margin:0">This creates the admin login. Keep the password safe.</p>
       <label>Shop name<input name="shop_name" required maxlength="100"></label>
       <label>Your name<input name="name" required></label>`}
-    <label>Username<input name="username" required autocomplete="username"></label>
+    <label>${s.chooseShop ? 'Username and shop, like admin@kadai1' : 'Username'}<input name="username" required autocomplete="username" autocapitalize="none" spellcheck="false"
+      value="${s.chooseShop && localStorage.getItem('shopCode') && `@${localStorage.getItem('shopCode')}`}"></label>
     <label>Password ${setup && '(at least 6 characters)'}<input name="password" type="password" required
       minlength="${setup ? 6 : 1}" autocomplete="${setup ? 'new-password' : 'current-password'}"></label>
     <label class="check"><input type="checkbox" id="show-pass"> Show password</label>
     <p class="error" role="alert"></p><button class="btn primary big">${setup ? 'Create shop' : 'Log in'}</button>
-    ${!setup && h`<button type="button" class="link" id="forgot">Forgot the admin password?</button>`}</form></section></div>`);
-  printName(setup ? 'Your shop' : s.settings.shop_name);
-  if (setup) $('[name=shop_name]').oninput = (e) => printName(e.target.value.trim() || 'Your shop');
-  if (!setup) $('#forgot').onclick = forgotPassword;
+    ${!setup && (!s.hosted || s.mail) && h`<button type="button" class="link" id="forgot">Forgot the admin password?</button>`}</form></section></div>`);
+  $('.sheet-name').textContent = setup ? 'Your shop' : s.settings.shop_name;
+  if (setup) $('[name=shop_name]').oninput = (e) => { $('.sheet-name').textContent = e.target.value.trim() || 'Your shop'; };
+  if (!setup && (!s.hosted || s.mail)) $('#forgot').onclick = () => (s.hosted ? forgotOnline(s) : forgotPassword());
   $('#show-pass').onchange = (e) => { $('[name=password]').type = e.target.checked ? 'text' : 'password'; };
-  $('.login input').focus();
+  const first = $('.login input');
+  first.focus();
+  if (first.value.startsWith('@')) first.setSelectionRange(0, 0);
+  if (s.notice) $('.login .error').textContent = s.notice;
   $('.login form').onsubmit = async (e) => {
     e.preventDefault();
     try {
-      const done = await api('POST', setup ? '/setup' : '/login', Object.fromEntries(new FormData(e.target)));
+      const form = Object.fromEntries(new FormData(e.target));
+      if (s.chooseShop) {
+        // The text after the last @ is the shop; the part before it is the username inside that shop.
+        const at = form.username.lastIndexOf('@');
+        if (at < 1 || at === form.username.length - 1) throw new Error('Type your username and shop like this: admin@kadai1');
+        Object.assign(form, { shop: form.username.slice(at + 1).trim().toLowerCase(), username: form.username.slice(0, at).trim() });
+      }
+      const done = await api('POST', setup ? '/setup' : '/login', form);
+      if (form.shop) localStorage.setItem('shopCode', form.shop.trim().toLowerCase());
+      if (done.needCode) return askCode(form, done);
       state.view = 'pos';
       cart = newCart();
       await start();
       if (done.recoveryCode) showRecoveryCode(done.recoveryCode);
+    } catch (err) { $('.login .error').textContent = err.message; }
+  };
+}
+
+// A page with the same look as the login, for the steps that come after the password.
+function stepPage(title, intro, fields, button) {
+  render($('#app'), h`<div class="login"><section class="sheet"><div class="ink-strip"></div>
+      <div class="sheet-body"><p class="sheet-date">${state.settings.shop_name}</p><h1 class="sheet-name">${title}</h1>
+        <p class="sheet-line">${intro}</p></div><p class="sheet-contact"></p></section>
+    <section class="entry"><form><h2>${title}</h2>${fields}
+      <p class="error" role="alert"></p><button class="btn primary big">${button}</button>
+      <button type="button" class="link" id="back">Back to log in</button></form></section></div>`);
+  $('.login input').focus();
+  $('#back').onclick = () => start();
+}
+const codeField = h`<label>6-digit code<input name="code" required inputmode="numeric" maxlength="6" pattern="[0-9]{6}" autocomplete="one-time-code" placeholder="123456"></label>`;
+// The password was right. The code that was emailed finishes the login.
+function askCode(login, r) {
+  stepPage('Check your email', `We sent a 6-digit code to ${r.hint}. It works for 10 minutes.`,
+    h`${codeField}<label class="check"><input type="checkbox" name="trust" checked> Trust this computer for 30 days (do not ask for a code again here)</label>
+      <button type="button" class="link" id="resend">Send a new code</button>`, 'Log in');
+  $('#resend').onclick = async () => {
+    try { r = await api('POST', '/login', login); $('.login .error').textContent = 'A new code was sent.'; } catch (err) { $('.login .error').textContent = err.message; }
+  };
+  $('.login form').onsubmit = async (e) => {
+    e.preventDefault();
+    const v = Object.fromEntries(new FormData(e.target));
+    try {
+      await api('POST', '/login/code', { shop: login.shop, challenge: r.challenge, code: v.code, trust: !!v.trust });
+      state.view = 'pos';
+      cart = newCart();
+      await start();
+    } catch (err) { $('.login .error').textContent = err.message; }
+  };
+}
+// Online: the code goes to the email saved for that user.
+function forgotOnline(s) {
+  const typed = $('.login [name=username]').value.trim();
+  stepPage('Forgot password', 'Type your username. If an email address is saved for it, a code is sent there.',
+    h`<label>${s.chooseShop ? 'Username and shop, like admin@kadai1' : 'Username'}<input name="username" required value="${typed}" autocapitalize="none" spellcheck="false"></label>`, 'Send code');
+  $('.login form').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const form = { username: e.target.username.value.trim() };
+      if (s.chooseShop) {
+        const at = form.username.lastIndexOf('@');
+        if (at < 1 || at === form.username.length - 1) throw new Error('Type your username and shop like this: admin@kadai1');
+        Object.assign(form, { shop: form.username.slice(at + 1).trim().toLowerCase(), username: form.username.slice(0, at).trim() });
+      }
+      resetStep(form, await api('POST', '/forgot', form));
+    } catch (err) { $('.login .error').textContent = err.message; }
+  };
+}
+function resetStep(form, r) {
+  stepPage('Set a new password', 'If an email address is saved for this user, a code was sent to it. Type the code and choose a new password.',
+    h`${codeField}<label>New password (at least 8 characters, not easy to guess)<input name="password" type="password" required minlength="8" autocomplete="new-password"></label>
+      <label>New password again<input name="again" type="password" required minlength="8" autocomplete="new-password"></label>
+      <p class="muted" style="margin:0">No email saved for you? Ask the shop admin or your POS seller for a new password.</p>`, 'Save new password');
+  $('.login form').onsubmit = async (e) => {
+    e.preventDefault();
+    const v = Object.fromEntries(new FormData(e.target));
+    try {
+      if (v.password !== v.again) throw new Error('The two new passwords are not the same');
+      await api('POST', '/forgot/verify', { shop: form.shop, challenge: r.challenge, code: v.code, password: v.password });
+      await start();
+      $('.login .error').textContent = 'Password changed. Log in with the new password.';
     } catch (err) { $('.login .error').textContent = err.message; }
   };
 }
@@ -358,6 +445,41 @@ async function showHelp() {
   $('#h-problem').focus();
 }
 
+// Shown instead of the POS while a user still has a temporary password.
+function choosePassword() {
+  render($('#app'), h`<div class="login"><section class="sheet"><div class="ink-strip"></div>
+      <div class="sheet-body"><p class="sheet-date">${state.user.name}</p><h1 class="sheet-name">Welcome</h1>
+        <p class="sheet-line">Before you start, choose your own password. The temporary one will stop working.</p></div><p class="sheet-contact"></p></section>
+    <section class="entry"><form><h2>Choose your password</h2>
+      <label>Temporary password (the one you were given)<input name="current" type="password" required autocomplete="current-password"></label>
+      <label>New password (at least 8 characters, not easy to guess)<input name="password" type="password" required minlength="8" autocomplete="new-password"></label>
+      <label>New password again<input name="again" type="password" required minlength="8" autocomplete="new-password"></label>
+      <p class="error" role="alert"></p><button class="btn primary big">Save and continue</button>
+      <button type="button" class="link" id="out">Log out</button></form></section></div>`);
+  $('.login input').focus();
+  $('#out').onclick = async () => { await api('POST', '/logout', {}); state.user = null; await start(); };
+  $('.login form').onsubmit = async (e) => {
+    e.preventDefault();
+    const v = Object.fromEntries(new FormData(e.target));
+    try {
+      if (v.password !== v.again) throw new Error('The two new passwords are not the same');
+      await api('POST', '/password', { current: v.current, password: v.password });
+      await start();
+      toast('Password saved');
+    } catch (err) { $('.login .error').textContent = err.message; }
+  };
+}
+// Any user can change their own password.
+function changeOwnPassword() {
+  openForm('Change my password', h`<label>Current password<input name="current" type="password" required autocomplete="current-password"></label>
+    <label>New password (at least 8 characters)<input name="password" type="password" required minlength="8" autocomplete="new-password"></label>
+    <label>New password again<input name="again" type="password" required minlength="8" autocomplete="new-password"></label>`, async (v) => {
+    if (v.password !== v.again) throw new Error('The two new passwords are not the same');
+    await api('POST', '/password', { current: v.current, password: v.password });
+    toast('Password changed');
+  });
+}
+
 function showRecoveryCode(code) {
   openDialog('Write down this recovery code', h`<p class="recovery">${code}</p>
     <p style="margin:0">If you forget the admin password, this code is the only way to set a new one yourself. Write it on paper and keep it
@@ -378,15 +500,6 @@ function forgotPassword() {
   }, 'Set new password');
 }
 
-// The shop name is set three times, once per ink; where all three overlap it reads as black.
-function printName(name) {
-  const plates = $('.plates');
-  $$('span', plates).forEach((p) => { p.textContent = name; });
-  const longestWord = Math.max(...name.split(/\s+/).map((w) => w.length), 4);
-  const cap = name.length > 40 ? 8 : name.length > 18 ? 12 : 27;
-  plates.style.setProperty('--size', Math.min(cap, 140 / longestWord));
-}
-
 const VIEWS = {
   pos: ['New bill', viewPos], jobs: ['Jobs', viewJobs], bills: ['Bills', viewBills],
   customers: ['Customers', viewCustomers], expenses: ['Expenses', viewExpenses], stock: ['Stock', viewStock],
@@ -398,9 +511,10 @@ function shell() {
     <div class="shop">${state.settings.shop_name}</div>
     <nav>${Object.entries(VIEWS).filter(([, v]) => !v[2] || isAdmin())
     .map(([k, v]) => h`<button data-view="${k}">${v[0]}</button>`)}</nav>
-    <div class="who">${licenseNotice()}${state.camera && h`<button class="btn small" id="cam" aria-pressed="${!!camera}">Camera scan</button> `}<button class="btn small" id="help">Help</button><br>${state.user.name}<br><button class="btn small" id="logout">Log out</button></div></aside><main></main></div>`);
+    <div class="who">${licenseNotice()}${state.camera && h`<button class="btn small" id="cam" aria-pressed="${!!camera}">Camera scan</button> `}<button class="btn small" id="help">Help</button><br>${state.user.name}<br><button class="btn small" id="mypw">Change password</button> <button class="btn small" id="logout">Log out</button></div></aside><main></main></div>`);
   $$('[data-view]').forEach((b) => { b.onclick = () => go(b.dataset.view); });
   $('#help').onclick = (e) => act(e.target, showHelp);
+  $('#mypw').onclick = changeOwnPassword;
   if (state.camera) $('#cam').onclick = (e) => act(e.target, async () => { if (camera) closeCamera(); else await openCamera(); });
   $('#logout').onclick = (e) => act(e.target, async () => { await api('POST', '/logout', {}); closeCamera(); state.user = null; await start(); });
   go(state.view);
@@ -423,8 +537,9 @@ const newCart = () => ({
 });
 let cart = newCart();
 let category = 'All';
+// The sections of the shop (Printing, Shop items and any the owner adds). Filled when the app starts.
 const SECTIONS = { print: 'Printing', goods: 'Shop items' };
-let section = localStorage.getItem('section') === 'goods' ? 'goods' : 'print';
+let section = localStorage.getItem('section') || 'print';
 
 function autoPrice(item) {
   if (item.product && !item.manual) item.unit_price = tierPrice(item.product, billableQty(item));
@@ -549,8 +664,10 @@ async function viewPos(main) {
   function drawProducts() {
     const cats = ['All', ...categories.filter((c) => !state.sections || c.section === section).map((c) => c.name)];
     if (!cats.includes(category)) category = 'All';
-    render($('.sections'), state.sections && Object.entries(SECTIONS).map(([k, v]) => h`<button data-section="${k}" aria-pressed="${k === section}">${v}</button>`));
+    render($('.sections'), state.sections && [...Object.entries(SECTIONS).map(([k, v]) => h`<button data-section="${k}" aria-pressed="${k === section}">${v}</button>`),
+      isAdmin() && h`<button class="add" data-add-section title="Add a new section" aria-label="Add a new section">+</button>`]);
     render($('.cats'), [...cats.map((c) => h`<button data-cat="${c}" aria-pressed="${c === category}">${c}</button>`),
+      isAdmin() && h`<button class="manage" data-new-cat>+ New category</button>`,
       isAdmin() && h`<button class="manage" data-manage>Edit categories</button>`,
       isAdmin() && state.sections && section === 'print' && h`<button class="manage" data-combos>Edit combos</button>`]);
     const found = matches();
@@ -573,10 +690,18 @@ async function viewPos(main) {
   };
   $('.cats').onclick = (e) => {
     if (e.target.closest('[data-manage]')) return act(null, manageCategories);
+    if (e.target.closest('[data-new-cat]')) {
+      return openForm(`New category in ${SECTIONS[section]}`, h`<label>Category name<input name="name" required maxlength="60" autofocus></label>`, async (v) => {
+        await api('POST', '/categories', { name: v.name.trim(), section });
+        category = v.name.trim();
+        refresh();
+      }, 'Add category');
+    }
     if (e.target.closest('[data-combos]')) return act(null, manageCombos);
     const b = e.target.closest('[data-cat]'); if (b) { category = b.dataset.cat; find.value = ''; drawProducts(); }
   };
   $('.sections').onclick = (e) => {
+    if (e.target.closest('[data-add-section]')) return act(null, manageSections);
     const b = e.target.closest('[data-section]');
     if (!b) return;
     section = b.dataset.section;
@@ -1311,6 +1436,26 @@ async function manageCategories() {
     if (del) del.onclick = () => { if (confirm('Delete this category?')) save(del, () => api('DELETE', `/categories/${id}`), 'Category deleted'); };
   }
 }
+// ---------- sections ----------
+async function manageSections() {
+  const rows = await api('GET', '/sections');
+  openDialog('Sections', h`<p class="muted" style="margin:0">A section is a part of your shop on the New bill screen, like Printing or Shop items. Add your own, for example Photo studio or Laminating. Then choose it when you add a product or a category.</p>
+    ${rows.map((x) => h`<form class="cat-row" data-key="${x.key}"><input name="name" value="${x.name}" required maxlength="40" aria-label="Section name">
+      <span class="muted">${x.categories} categories</span><button class="btn small">Rename</button>
+      <button type="button" class="btn small danger" data-del ${x.categories || x.key === 'print' || x.key === 'goods' ? 'disabled title="Built-in, or it still has categories"' : ''}>Delete</button></form>`)}
+    <form class="cat-row" id="sec-add"><input name="name" required maxlength="40" placeholder="New section name" aria-label="New section name"><button class="btn primary">Add section</button></form>`);
+  dialog.addEventListener('close', () => { if (state.user) start(); }, { once: true, signal: categoryDialog() });
+  const save = (button, fn, message) => act(button, async () => { await fn(); await manageSections(); toast(message); });
+  for (const form of $$('.cat-row', dialog)) {
+    const key = form.dataset.key;
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      save(e.submitter, () => api('POST', '/sections', { key, name: form.elements.name.value.trim() }), key ? 'Section saved' : 'Section added');
+    };
+    const del = $('[data-del]', form);
+    if (del) del.onclick = () => { if (confirm('Delete this section?')) save(del, () => api('POST', '/sections/remove', { key }), 'Section deleted'); };
+  }
+}
 // ---------- combos ----------
 async function manageCombos() {
   const [rows, products] = await Promise.all([api('GET', '/combos'), api('GET', '/products')]);
@@ -1369,7 +1514,7 @@ async function viewProducts(main) {
   rows.sort((a, b) => names.indexOf(a.category) - names.indexOf(b.category) || a.id - b.id);
   render(main, h`<div class="head"><h1>Products and prices</h1><input type="search" id="q" placeholder="Scan or search" value="${productFilter.q}" aria-label="Search products">
       <select id="category" aria-label="Category">${options(Object.fromEntries(['All', ...names].map((n) => [n, n === 'All' ? 'All categories' : n])), productFilter.category)}</select>
-      <button class="btn" id="cats">Edit categories</button><button class="btn" id="import">Import from Excel</button>${state.sections && h`<button class="btn" id="combos">Combos</button>`}${state.returns && h`<button class="btn" id="stickers">Print stickers</button>`}<button class="btn primary" id="add">Add product</button></div>
+      <button class="btn" id="cats">Edit categories</button>${state.sections && isAdmin() && h`<button class="btn" id="secs">Sections</button>`}<button class="btn" id="import">Import from Excel</button>${state.sections && h`<button class="btn" id="combos">Combos</button>`}${state.returns && h`<button class="btn" id="stickers">Print stickers</button>`}<button class="btn primary" id="add">Add product</button></div>
     <div id="list"></div>`);
   const draw = () => {
     const words = productFilter.q.toLowerCase().split(/\s+/).filter(Boolean);
@@ -1389,9 +1534,13 @@ async function viewProducts(main) {
   const form = (p = { tiers: [], own_stock: true, category: productFilter.category }) => {
     const shared = materials.filter((m) => !m.product_id);
     const uses = p.own_stock ? 'own' : p.material_id || '';
+    // The section is chosen here; the category list shows only the categories of that section.
+    const inMySection = (sec) => categories.filter((c) => !state.sections || c.section === sec).map((c) => c.name);
+    const mySection = categories.find((c) => c.name === p.category)?.section || section;
     openForm(p.id ? 'Edit product' : 'Add product', h`<label>Name<input name="name" required value="${p.name}"></label>
       <label>Barcode, optional (scan it now; one per line if there are several)<textarea name="barcodes" data-scan rows="2" placeholder="No barcode? Leave empty">${(p.barcodes || []).join('\n')}</textarea></label>
-      <div class="two"><label>Category<select name="category" required>${options(Object.fromEntries(names.map((n) => [n, n])), p.category)}</select></label>
+      <div class="two">${state.sections && h`<label>Section<select name="section">${options(SECTIONS, mySection)}</select></label>`}
+        <label>Category<select name="category" required>${options(Object.fromEntries(inMySection(mySection).map((n) => [n, n])), p.category)}</select></label>
         <label>Price is for<select name="pricing">${options({ unit: 'Each piece or page', sqft: 'Square foot (width × height)' }, p.pricing)}</select></label>
         <label>Selling price<input name="price" inputmode="decimal" required value="${p.price != null && plain(p.price)}"></label>
         <label>Cost price (to see profit)<input name="cost" inputmode="decimal" value="${p.cost > 0 && plain(p.cost)}"></label>
@@ -1423,6 +1572,12 @@ async function viewProducts(main) {
     };
     $('[name=uses]', dialog).onchange = toggle;
     toggle();
+    if (state.sections) {
+      $('[name=section]', dialog).onchange = (e) => {
+        const list = inMySection(e.target.value);
+        $('[name=category]', dialog).innerHTML = esc(options(Object.fromEntries(list.map((n) => [n, n])), list[0]));
+      };
+    }
     $('#more').onclick = () => $('#tiers').insertAdjacentHTML('beforeend', esc(tierRow()));
     if (p.id) {
       if (state.returns) $('#sticker').onclick = (e) => act(e.target, () => stickers([{ id: p.id, count: 1 }]));
@@ -1436,6 +1591,7 @@ async function viewProducts(main) {
     if (p) form(p); else act(null, () => quickItem(code, refresh));
   };
   $('#cats', main).onclick = (e) => act(e.target, manageCategories);
+  if (state.sections && isAdmin()) $('#secs', main).onclick = (e) => act(e.target, manageSections);
   $('#import', main).onclick = importItems;
   if (state.sections) $('#combos', main).onclick = (e) => act(e.target, manageCombos);
   if (state.returns) $('#stickers', main).onclick = (e) => act(e.target, () => stickers());
@@ -1578,11 +1734,12 @@ async function viewSettings(main) {
         <td>${u.role === 'admin' ? 'Admin' : 'Cashier'} ${!u.active && h`<span class="tag void">Blocked</span>`}</td><td class="n"><button class="btn small" data-user="${u.id}">Edit</button></td></tr>`)}</tbody></table>
         <p class="muted">Cashiers cannot see reports, change products, cancel bills or open settings.</p><button class="btn" id="add">Add user</button>
         <button class="btn" id="recovery">New recovery code</button><p class="muted" id="recovery-info" style="margin-bottom:0"></p></div>
-      <form class="card" id="license"><h2>License</h2><p>${{ active: `Active. Support until ${state.license.until}.`, expired: `Support ended on ${state.license.until}. Everything still works. Renew to get updates and help.`,
+      <form class="card" id="license" ${state.hosted && 'hidden'}><h2>License</h2><p>${{ active: `Active. Support until ${state.license.until}.`, expired: `Support ended on ${state.license.until}. Everything still works. Renew to get updates and help.`,
     trial: `Trial: ${state.license.daysLeft} days left.`, ended: 'The trial has ended. New bills need a license key. Old bills, payments and backups still work.' }[state.license.status]}<br>
         Computer ID: <b style="user-select:all" id="computer-id"></b></p>
         <label>License key<textarea name="key" rows="3" required></textarea></label><p><button class="btn">Activate</button></p></form>
-      <div class="card"><h2>Backup</h2><div id="backup-info"></div>
+      <div class="card"><h2>Backup</h2><div id="backup-info" ${state.hosted && 'hidden'}></div>
+        ${state.hosted && h`<p>The server keeps a backup every day. You can also keep your own copy.</p>`}
         <a class="btn" style="text-decoration:none;color:inherit" href="/api/backup" download>Download backup</a></div></div></div>`);
   act(null, async () => { $('#computer-id').textContent = (await api('GET', '/help')).computerId; });
   $('#license').onsubmit = (e) => {
@@ -1630,10 +1787,13 @@ async function viewSettings(main) {
   };
   const form = (u = {}) => openForm(u.id ? 'Edit user' : 'Add user', h`<label>Name<input name="name" required value="${u.name}"></label>
     <label>Username<input name="username" required value="${u.username}" autocomplete="off"></label>
-    <label>${u.id ? 'New password (leave empty to keep)' : 'Password (at least 6 characters)'}<input type="password" name="password" autocomplete="new-password" ${u.id ? '' : 'required'}></label>
+    <label>${u.id ? 'New temporary password (leave empty to keep)' : 'Temporary password (at least 6 characters)'}<input type="password" name="password" autocomplete="new-password" ${u.id ? '' : 'required'}></label>
+    <label class="check"><input type="checkbox" name="must_change" checked> They choose their own password when they next log in</label>
     <label>Role<select name="role">${options({ cashier: 'Cashier', admin: 'Admin' }, u.role)}</select></label>
+    ${state.mail && (u.id === state.user.id ? h`<p class="muted" style="margin:0">Your email: ${u.email || 'none'}. Only your seller can change it.</p>` : h`<label>Email (their own, optional)<input type="email" name="email" value="${u.email}" autocomplete="off"></label>
+      <label class="check"><input type="checkbox" name="email_login" ${u.email_login ? 'checked' : ''}> Ask for a code sent to this email when they log in</label>`)}
     ${u.id && h`<label class="check"><input type="checkbox" name="blocked" ${u.active ? '' : 'checked'}> Block this user from logging in</label>`}`,
-  async (v) => { await api('POST', '/users', { ...v, id: u.id, active: !v.blocked }); refresh(); });
+  async (v) => { await api('POST', '/users', { ...v, id: u.id, active: !v.blocked, email_login: !!v.email_login }); refresh(); });
   $('#add', main).onclick = () => form();
   $$('[data-user]', main).forEach((b) => { b.onclick = () => form(users.find((u) => u.id === Number(b.dataset.user))); });
 }

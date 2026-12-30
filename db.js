@@ -157,6 +157,38 @@ function upgrade(db) {
       CREATE TABLE combo_items (combo_id INTEGER NOT NULL REFERENCES combos(id), product_id INTEGER NOT NULL REFERENCES products(id), qty REAL NOT NULL);
       PRAGMA user_version = 4;`);
   }
+  if (version < 5) {
+    // A user given a temporary password must choose their own before doing anything else.
+    db.exec(`
+      ALTER TABLE users ADD COLUMN must_change INTEGER NOT NULL DEFAULT 0;
+      PRAGMA user_version = 5;`);
+  }
+  if (version < 6) {
+    // A temporary password stops working after a few days. 0 = never (older users).
+    db.exec(`
+      ALTER TABLE users ADD COLUMN temp_until INTEGER NOT NULL DEFAULT 0;
+      PRAGMA user_version = 6;`);
+  }
+  if (version < 7) {
+    // Online system only: login codes sent by email, one-time codes in progress, and computers that were trusted.
+    db.exec(`
+      ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT '';
+      ALTER TABLE users ADD COLUMN email_login INTEGER NOT NULL DEFAULT 0;
+      CREATE TABLE challenges (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, code_hash TEXT NOT NULL, expires INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, purpose TEXT NOT NULL);
+      CREATE TABLE trusted (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires INTEGER NOT NULL);
+      PRAGMA user_version = 7;`);
+  }
+  if (version < 8) {
+    // The shop can add its own sections besides Printing and Shop items. The old check on categories.section is dropped by rebuilding the table.
+    db.exec(`
+      CREATE TABLE sections (key TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort INTEGER NOT NULL DEFAULT 0);
+      INSERT INTO sections VALUES ('print', 'Printing', 1), ('goods', 'Shop items', 2);
+      CREATE TABLE categories_new (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort INTEGER NOT NULL DEFAULT 0, section TEXT NOT NULL DEFAULT 'print');
+      INSERT INTO categories_new SELECT id, name, sort, section FROM categories;
+      DROP TABLE categories;
+      ALTER TABLE categories_new RENAME TO categories;
+      PRAGMA user_version = 8;`);
+  }
 }
 
 export function openDb(dir) {

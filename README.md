@@ -85,3 +85,26 @@ Code-உம் தொலைந்தால், கடையின் computer-�
 
 `npm test` runs the tests. `server.js` is the API, `db.js` the SQLite schema and sample data, `public/` the screens.
 `public/pricing.js` is shared by both sides. No npm packages are used.
+
+## Online POS (ஒரு server, பல கடைகள்)
+
+- `start-hosted.bat`: இந்த computer-ல் சோதிக்க. Seller பக்கம்: http://admin.localhost:4100
+- ஒவ்வொரு கடைக்கும் தனி address (`கடை.domain`) மற்றும் தனி database (`hosted-data\shops\கடை`). ஒன்றின் data இன்னொன்றுக்குத் தெரியாது.
+- Seller பக்கத்தில் கடை சேர்க்க, நிறுத்த, admin password மாற்ற, paid until தேதி போடலாம். கடைகளின் விற்பனை விவரம் காட்டப்படாது.
+- Seller password மறந்தால்: `node hosted.js --new-password`
+- Internet-ல் போடும்போது: `DOMAIN=உங்கள்domain SECURE=1`, முன்னால் HTTPS proxy (எ.கா. Caddy), மற்றும் `hosted-data`-வுக்கு வேறு இடத்தில் backup அவசியம்.
+
+### Email code (வங்கி app போல் பாதுகாப்பு)
+
+Online system-ல் மட்டும். Password சரியாக இருந்தாலும், உரிமையாளரின் email-க்கு வரும் 6 இலக்க code-உம் தேவை.
+
+- **Server-ல் SMTP அமைக்க** (Gmail "App password" அல்லது Brevo/Mailgun போன்றது): `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=465`, `SMTP_USER=உங்கள்@gmail.com`, `SMTP_PASS=app-password`, `SMTP_FROM="Print POS <உங்கள்@gmail.com>"` (port 587 என்றால் `SMTP_SECURE=starttls`). இவை server-ன் environment-ல் மட்டும்; code-ல் அல்லது GitHub-ல் போடக்கூடாது.
+- Seller பக்கத்தில் கடை சேர்க்கும்போது **Owner email** கொடுங்கள். அந்த admin-க்கு code கட்டாயம்.
+- Code 10 நிமிடம் செல்லும்; 5 தவறான முயற்சிக்குப் பின் செயலிழக்கும்.
+- **Trust this computer for 30 days**: கடை counter computer-ல் ஒருமுறை code கொடுத்தால் 30 நாள் கேட்காது. Password மாற்றினால் / email மாற்றினால் / Reset செய்தால் இது அழியும்.
+- **Cashier**: Settings > Users-ல் cashier-க்கு அவர்களின் சொந்த email கொடுத்து "Ask for a code…" tick செய்தால், code அவர்கள் email-க்குப் போகும். Email இல்லாத cashier password மட்டும். Admin தன் email-ஐ தானே மாற்ற முடியாது (seller மட்டும்).
+- **Forgot password**: login பக்கத்தில் link; email-க்கு code வந்து புதிய password வைக்கலாம். Email இல்லாத user-க்கு admin / seller புதிய password கொடுக்க வேண்டும்.
+- **அவசரம்** (உரிமையாளர் email-ஐத் திறக்க முடியவில்லை): Seller பக்கத்தில் Edit > "Pause email codes". பிறகு மீண்டும் on செய்யவும்.
+- SMTP அமைக்காவிட்டால் code அம்சம் தானாக OFF (password மட்டும்); seller பக்கத்தில் எச்சரிக்கை தெரியும்.
+- Setup-file install செய்யும் கடைகளுக்கு இது பொருந்தாது.
+  இவை இன்னும் அமைக்கப்படவில்லை.

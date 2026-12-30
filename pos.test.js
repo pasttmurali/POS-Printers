@@ -357,6 +357,48 @@ test('printing and goods sections, combos, grouped bill lines', async () => {
   assert.equal((await call('cash', 'GET', `/invoices/${bill.id}`)).data.items[0].group_name, 'Bookmark', 'old bills keep their group');
 });
 
+test('temporary passwords must be changed before anything else works', async () => {
+  const made = (await call('boss', 'POST', '/users', { name: 'New', username: 'newbie', password: 'temp123', role: 'cashier', must_change: true })).status;
+  assert.equal(made, 200);
+  assert.equal((await call('nb', 'POST', '/login', { username: 'newbie', password: 'temp123' })).status, 200);
+  assert.equal((await call('nb', 'GET', '/state')).data.user.must_change, 1);
+  assert.equal((await call('nb', 'GET', '/products')).status, 403);
+  assert.equal((await call('nb', 'POST', '/invoices', { kind: 'quote', items: [] })).status, 403);
+  const change = (current, password) => call('nb', 'POST', '/password', { current, password });
+  assert.equal((await change('wrong', 'longenough1')).status, 400, 'old password must be right');
+  assert.equal((await change('temp123', 'short')).status, 400, 'too short');
+  assert.equal((await change('temp123', 'temp123')).status, 400, 'must be new');
+  for (const weak of ['password1', 'Password1', '12345678', '1234567890', '98765432', '0000000000', 'aaaaaaaa']) {
+    const r = await change('temp123', weak);
+    assert.equal(r.status, 400, weak);
+    assert.match(r.data.error, /easy to guess|same as the username/);
+  }
+  assert.equal((await change('temp123', 'my-own-pass')).status, 200);
+  assert.equal((await call('nb', 'GET', '/products')).status, 200);
+  assert.equal((await call('nb2', 'POST', '/login', { username: 'newbie', password: 'temp123' })).status, 401);
+  assert.equal((await call('nb2', 'POST', '/login', { username: 'newbie', password: 'my-own-pass' })).status, 200);
+  // Without the flag the user can work at once, and the admin can ask for a change again later.
+  await call('boss', 'POST', '/users', { name: 'Plain', username: 'plain', password: 'plain123', role: 'cashier' });
+  await call('pl', 'POST', '/login', { username: 'plain', password: 'plain123' });
+  assert.equal((await call('pl', 'GET', '/products')).status, 200);
+  const id = (await call('boss', 'GET', '/users')).data.find((u) => u.username === 'plain').id;
+  await call('boss', 'POST', '/users', { id, name: 'Plain', username: 'plain', role: 'cashier', password: 'again123', must_change: true });
+  assert.equal((await call('pl2', 'POST', '/login', { username: 'plain', password: 'again123' })).status, 200);
+  assert.equal((await call('pl2', 'GET', '/products')).status, 403);
+
+  // A temporary password stops working after 3 days; a new one from the admin works again.
+  await call('boss', 'POST', '/users', { name: 'Late', username: 'late', password: 'late1234', role: 'cashier', must_change: true });
+  app.db.prepare("UPDATE users SET temp_until = ? WHERE username = 'late'").run(Date.now() - 1000);
+  const late = await call('lt', 'POST', '/login', { username: 'late', password: 'late1234' });
+  assert.deepEqual([late.status, /expired/.test(late.data.error)], [401, true]);
+  assert.equal((await call('lt', 'POST', '/login', { username: 'late', password: 'wrong' })).data.error, 'Wrong username or password', 'only the right password learns it expired');
+  const lateId = (await call('boss', 'GET', '/users')).data.find((u) => u.username === 'late').id;
+  await call('boss', 'POST', '/users', { id: lateId, name: 'Late', username: 'late', role: 'cashier', password: 'later1234', must_change: true });
+  assert.equal((await call('lt', 'POST', '/login', { username: 'late', password: 'later1234' })).status, 200);
+  assert.equal((await call('lt', 'POST', '/password', { current: 'later1234', password: 'Fine-and-long-1' })).status, 200);
+  assert.equal(app.db.prepare("SELECT temp_until FROM users WHERE username = 'late'").get().temp_until, 0);
+});
+
 test('categories: add, rename, order, delete', async () => {
   const list = async () => (await call('cash', 'GET', '/categories')).data;
   const first = (await list())[0];
@@ -403,4 +445,21 @@ test('search, expenses and backup', async () => {
   assert.equal(readdirSync(join(dir, 'backups')).length, 1);
   const res = await fetch(`${base}/backup`, { headers: { Cookie: cookies.boss } });
   assert.match(Buffer.from(await res.arrayBuffer()).subarray(0, 15).toString(), /^SQLite format 3/);
+});
+
+test('the shop can add its own sections', async () => {
+  assert.equal((await call('cash', 'POST', '/sections', { name: 'Photo studio' })).status, 403, 'only the admin');
+  assert.equal((await call('boss', 'POST', '/sections', { name: 'Photo studio' })).status, 200);
+  assert.equal((await call('boss', 'POST', '/sections', { name: 'photo STUDIO' })).status, 400, 'same name twice');
+  const list = (await call('cash', 'GET', '/state')).data.sectionList;
+  assert.deepEqual(list.map((s) => s.name), ['Printing', 'Shop items', 'Photo studio']);
+  const key = list[2].key;
+  assert.equal((await call('boss', 'POST', '/categories', { name: 'Frames', section: key })).status, 200);
+  assert.equal((await call('boss', 'POST', '/sections/remove', { key })).status, 400, 'it has a category');
+  assert.equal((await call('boss', 'POST', '/sections/remove', { key: 'print' })).status, 400, 'built-in');
+  const frames = (await call('cash', 'GET', '/categories')).data.find((c) => c.name === 'Frames');
+  assert.equal(frames.section, key);
+  await call('boss', 'DELETE', `/categories/${frames.id}`);
+  assert.equal((await call('boss', 'POST', '/sections', { key, name: 'Photos' })).status, 200);
+  assert.equal((await call('boss', 'POST', '/sections/remove', { key })).status, 200);
 });

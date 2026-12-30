@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PrintShop POS: billing for printing and stationery shops</title>
+<meta name="description" content="Billing, stock and job orders for printing, copy and stationery shops. Barcode scanner, camera scan, stickers, returns. Works offline or online.">
+<style>
+:root { --ink: #17212b; --muted: #5b6875; --line: #d9dfe4; --bg: #f4f6f8; --primary: #00708f; --primary-dark: #00566e; --soft: #e2f1f5; --wa: #1f9d55; }
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+html[lang=en] [data-ta], html[lang=ta] [data-en] { display: none !important; }
+body { margin: 0; color: var(--ink); background: #fff; font: 17px/1.6 "Segoe UI", "Nirmala UI", system-ui, sans-serif; }
+a { color: inherit; }
+.wrap { max-width: 1120px; margin: 0 auto; padding: 0 22px; }
+.strip { height: 6px; background: linear-gradient(90deg, #00a0c6 25%, #d6186f 25% 50%, #f5c400 50% 75%, #17212b 75%); }
+header { position: sticky; top: 0; z-index: 5; background: rgb(255 255 255 / .94); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
+header .wrap { display: flex; align-items: center; gap: 22px; min-height: 62px; }
+.logo { font-weight: 800; font-size: 20px; text-decoration: none; letter-spacing: -.01em; }
+.logo i { font-style: normal; color: var(--primary); }
+nav { display: flex; gap: 20px; margin-left: auto; font-size: 15px; }
+nav a { text-decoration: none; color: var(--muted); }
+nav a:hover { color: var(--ink); }
+.lang { display: flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.lang button { border: 0; background: #fff; padding: 6px 11px; font: inherit; font-size: 14px; cursor: pointer; }
+.lang button[aria-pressed=true] { background: var(--ink); color: #fff; }
+.btn { display: inline-block; padding: 13px 24px; border-radius: 10px; border: 1px solid var(--ink); background: #fff; font-weight: 600; text-decoration: none; cursor: pointer; }
+.btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+.btn.primary:hover { background: var(--primary-dark); }
+.btn.wa { background: var(--wa); border-color: var(--wa); color: #fff; }
+.hero { background: var(--ink); color: #fff; padding: 76px 0 0; overflow: hidden; }
+.hero .wrap { display: grid; grid-template-columns: 1fr 1.15fr; gap: 44px; align-items: center; }
+.eyebrow { color: #7fd3ea; font-weight: 700; font-size: 14px; letter-spacing: .08em; text-transform: uppercase; margin: 0 0 12px; }
+h1 { font-size: clamp(34px, 5vw, 56px); line-height: 1.08; margin: 0 0 18px; letter-spacing: -.02em; }
+html[lang=ta] h1 { font-size: clamp(28px, 3.6vw, 42px); line-height: 1.25; }
+.lead { font-size: 19px; color: #ccd5dd; margin: 0 0 26px; max-width: 34em; }
+.cta { display: flex; gap: 12px; flex-wrap: wrap; }
+.hero .btn:not(.primary):not(.wa) { background: none; color: #fff; border-color: #5b6875; }
+.points { display: flex; gap: 22px; flex-wrap: wrap; margin: 26px 0 0; padding: 0; list-style: none; color: #ccd5dd; font-size: 15px; }
+.points li::before { content: '✓ '; color: #7fd3ea; font-weight: 700; }
+.shot { border-radius: 14px 14px 0 0; box-shadow: 0 -6px 50px rgb(0 0 0 / .45); display: block; width: 100%; margin-top: 30px; }
+section { padding: 78px 0; }
+section.alt { background: var(--bg); }
+h2 { font-size: clamp(27px, 3.6vw, 38px); line-height: 1.15; margin: 0 0 12px; letter-spacing: -.01em; }
+.sub { color: var(--muted); font-size: 18px; margin: 0 0 40px; max-width: 40em; }
+.eyebrow.dark { color: var(--primary); }
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+.card { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 24px; }
+.card h3 { margin: 0 0 6px; font-size: 19px; }
+.card p { margin: 0; color: var(--muted); font-size: 16px; }
+.card .ico { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 11px; background: var(--soft); font-size: 22px; margin-bottom: 14px; }
+.split { display: grid; grid-template-columns: 1fr 1.2fr; gap: 44px; align-items: center; }
+.split.flip { grid-template-columns: 1.2fr 1fr; }
+.split img { width: 100%; border-radius: 14px; border: 1px solid var(--line); box-shadow: 0 14px 40px rgb(23 33 43 / .14); }
+.split ul { padding-left: 20px; color: var(--muted); }
+.split li { margin: 7px 0; }
+.who { display: flex; flex-wrap: wrap; gap: 10px; }
+.who span { padding: 9px 18px; border: 1px solid var(--line); border-radius: 30px; background: #fff; font-weight: 600; font-size: 15px; }
+.steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; counter-reset: n; }
+.steps .card { counter-increment: n; }
+.steps .card::before { content: counter(n); display: grid; place-items: center; width: 38px; height: 38px; border-radius: 50%; background: var(--ink); color: #fff; font-weight: 700; margin-bottom: 14px; }
+.plans { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; max-width: 860px; }
+.plan { border: 2px solid var(--line); border-radius: 16px; padding: 30px; background: #fff; position: relative; }
+.plan.best { border-color: var(--primary); }
+.badge { position: absolute; top: -13px; left: 24px; background: var(--primary); color: #fff; font-size: 13px; font-weight: 700; padding: 3px 13px; border-radius: 20px; }
+.plan h3 { margin: 0; font-size: 22px; }
+.plan .tag { color: var(--muted); margin: 4px 0 16px; }
+.plan .price { font-size: 22px; font-weight: 700; margin: 0 0 16px; }
+.plan ul { padding: 0; margin: 0 0 24px; list-style: none; }
+.plan li { padding: 6px 0 6px 28px; position: relative; font-size: 16px; }
+.plan li::before { content: '✓'; position: absolute; left: 0; color: var(--primary); font-weight: 700; }
+.plan .btn { display: block; text-align: center; }
+.note { color: var(--muted); font-size: 15px; margin-top: 22px; max-width: 46em; }
+.final { background: var(--ink); color: #fff; text-align: center; }
+.final .lead { margin-left: auto; margin-right: auto; }
+.final .cta { justify-content: center; }
+footer { background: #0f171f; color: #9fb0bf; padding: 28px 0; font-size: 15px; }
+footer .wrap { display: flex; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+.float { position: fixed; right: 18px; bottom: 18px; z-index: 6; display: flex; align-items: center; gap: 9px; padding: 13px 20px; border-radius: 40px; background: var(--wa); color: #fff; font-weight: 700; text-decoration: none; box-shadow: 0 8px 26px rgb(0 0 0 / .3); }
+@media (max-width: 860px) {
+  nav { display: none; }
+  .lang { margin-left: auto; }
+  .hero { padding-top: 48px; }
+  .hero .wrap, .split, .split.flip { grid-template-columns: 1fr; }
+  .grid, .steps, .plans { grid-template-columns: 1fr; }
+  section { padding: 54px 0; }
+}
+</style>
+</head>
+<body>
+<div class="strip"></div>
+<header><div class="wrap">
+  <a class="logo" href="#top">PrintShop <i>POS</i></a>
+  <nav>
+    <a href="#features"><span data-en>Features</span><span data-ta>வசதிகள்</span></a>
+    <a href="#who"><span data-en>Who it is for</span><span data-ta>யாருக்கு</span></a>
+    <a href="#start"><span data-en>How to start</span><span data-ta>தொடங்குவது</span></a>
+    <a href="#plans"><span data-en>Plans</span><span data-ta>தொகுப்புகள்</span></a>
+  </nav>
+  <div class="lang" role="group" aria-label="Language"><button data-lang="en" aria-pressed="true">English</button><button data-lang="ta" aria-pressed="false">தமிழ்</button></div>
+</div></header>
+
+<div class="hero" id="top"><div class="wrap">
+  <div>
+    <p class="eyebrow"><span data-en>For printing, copy and stationery shops</span><span data-ta>Printing, copy, stationery கடைகளுக்கு</span></p>
+    <h1><span data-en>One system for your printing jobs and your shop counter</span><span data-ta>Printing வேலையும் கடை விற்பனையும் ஒரே system-ல்</span></h1>
+    <p class="lead"><span data-en>Bill photocopies, banners and stickers, and sell books, pens and copies with a barcode scanner. Part payments, job orders, returns and stock are built in.</span><span data-ta>Photocopy, banner, sticker bill போடுங்கள்; புத்தகம், பேனா, கொப்பிகளை barcode scanner-ல் விற்கலாம். பாதிப் பணம், job order, return, stock எல்லாம் உள்ளே.</span></p>
+    <div class="cta">
+      <a class="btn wa" href="https://wa.me/94763530225?text=Hello%2C%20I%20want%20to%20see%20the%20POS%20demo" target="_blank" rel="noopener"><span data-en>Ask for a demo on WhatsApp</span><span data-ta>WhatsApp-ல் demo கேளுங்கள்</span></a>
+      <a class="btn" href="#plans"><span data-en>See plans</span><span data-ta>தொகுப்புகளைப் பார்க்க</span></a>
+    </div>
+    <ul class="points">
+      <li><span data-en>Works without internet</span><span data-ta>Internet இல்லாமலும் இயங்கும்</span></li>
+      <li><span data-en>Admin and cashier logins</span><span data-ta>Admin, cashier login</span></li>
+      <li><span data-en>Daily backup</span><span data-ta>தினசரி backup</span></li>
+    </ul>
+  </div>
+  <img class="shot" src="img/bill.jpg" alt="The New bill screen with a Bookmark combo: printing and cutting added together" width="1366" height="768">
+</div></div>
+
+<section id="who"><div class="wrap">
+  <p class="eyebrow dark"><span data-en>Who it is for</span><span data-ta>யாருக்கு</span></p>
+  <h2><span data-en>Made for shops that print and sell</span><span data-ta>Print செய்து விற்கும் கடைகளுக்காக</span></h2>
+  <p class="sub"><span data-en>Most billing software is built for shops that only sell goods. This one also understands printing work.</span><span data-ta>பெரும்பாலான billing software பொருள் விற்கும் கடைகளுக்கு மட்டும். இது printing வேலையையும் புரிந்துகொள்ளும்.</span></p>
+  <div class="who">
+    <span data-en>Photocopy shops</span><span data-ta>Photocopy கடைகள்</span>
+    <span data-en>Printing and flex</span><span data-ta>Printing, flex</span>
+    <span data-en>Stationery and books</span><span data-ta>Stationery, புத்தகம்</span>
+    <span data-en>School supplies</span><span data-ta>பாடசாலை உபகரணம்</span>
+    <span data-en>Photo and gift shops</span><span data-ta>Photo, gift கடைகள்</span>
+    <span data-en>Card and invitation printers</span><span data-ta>அழைப்பிதழ் அச்சகம்</span>
+  </div>
+</div></section>
+
+<section class="alt" id="features"><div class="wrap">
+  <p class="eyebrow dark"><span data-en>Features</span><span data-ta>வசதிகள்</span></p>
+  <h2><span data-en>Everything for the counter, in one place</span><span data-ta>கடை counter-க்கு வேண்டிய எல்லாம் ஒரே இடத்தில்</span></h2>
+  <p class="sub"><span data-en>Two sections on every bill, Printing and Shop items, so nothing gets mixed up.</span><span data-ta>ஒவ்வொரு bill-லும் இரண்டு பகுதி: Printing, Shop items. குழப்பமே இல்லை.</span></p>
+  <div class="grid">
+    <div class="card"><div class="ico">🖨️</div><h3><span data-en>Printing prices</span><span data-ta>Printing விலைகள்</span></h3><p><span data-en>Per page, per square foot, bulk prices and minimum charges. Add the print, the cutting and the binding of one job together.</span><span data-ta>பக்கம், சதுர அடி, bulk விலை, குறைந்தபட்சக் கட்டணம். ஒரு வேலையின் print, cutting, binding-ஐ ஒன்றாகச் சேர்க்கலாம்.</span></p></div>
+    <div class="card"><div class="ico">📦</div><h3><span data-en>Job orders and part payment</span><span data-ta>Job order, பாதிப் பணம்</span></h3><p><span data-en>Take an advance, track Pending, Printing and Ready, then collect the balance and deliver.</span><span data-ta>Advance வாங்கி, Pending, Printing, Ready என்று நிலை பார்த்து, மீதிப் பணம் வாங்கி ஒப்படைக்கலாம்.</span></p></div>
+    <div class="card"><div class="ico">🔍</div><h3><span data-en>Barcode scanner or camera</span><span data-ta>Barcode scanner அல்லது camera</span></h3><p><span data-en>Plug in any USB scanner and scan. No scanner yet? The computer's camera reads barcodes too.</span><span data-ta>எந்த USB scanner-ஐயும் குத்தி scan பண்ணலாம். Scanner இல்லையா? Computer camera-வும் படிக்கும்.</span></p></div>
+    <div class="card"><div class="ico">🏷️</div><h3><span data-en>Barcode stickers</span><span data-ta>Barcode sticker</span></h3><p><span data-en>Goods without a barcode get one. Print stickers on an A4 sheet or a label roll.</span><span data-ta>Barcode இல்லாத பொருளுக்கு ஒன்று உருவாக்கி, A4 sheet அல்லது label roll-ல் sticker print செய்யலாம்.</span></p></div>
+    <div class="card"><div class="ico">↩️</div><h3><span data-en>Return one item</span><span data-ta>ஒரு பொருளை return</span></h3><p><span data-en>Take back a single item without cancelling the whole bill. The refund is worked out for you.</span><span data-ta>முழு bill-ஐ cancel பண்ணாமல் ஒரு பொருளை மட்டும் திரும்பப் பெறலாம். கொடுக்க வேண்டிய பணம் தானாகத் தெரியும்.</span></p></div>
+    <div class="card"><div class="ico">📊</div><h3><span data-en>Stock and reports</span><span data-ta>Stock, reports</span></h3><p><span data-en>Stock goes down as you bill. Low-stock warnings, daily sales, profit on goods and what customers owe.</span><span data-ta>Bill போட stock தானாகக் குறையும். Low stock எச்சரிக்கை, தினசரி விற்பனை, இலாபம், customer பாக்கி.</span></p></div>
+    <div class="card"><div class="ico">💸</div><h3><span data-en>Discounts</span><span data-ta>Discount</span></h3><p><span data-en>Per item or on the whole bill, as a percentage or an amount.</span><span data-ta>ஒவ்வொரு பொருளுக்கும் அல்லது முழு bill-க்கும், சதவீதமாகவோ தொகையாகவோ.</span></p></div>
+    <div class="card"><div class="ico">👥</div><h3><span data-en>Admin and cashiers</span><span data-ta>Admin, cashier</span></h3><p><span data-en>Cashiers can bill. Only the admin can see reports, change prices and cancel bills.</span><span data-ta>Cashier bill போடலாம். Reports, விலை மாற்றம், bill cancel admin-க்கு மட்டும்.</span></p></div>
+    <div class="card"><div class="ico">☁️</div><h3><span data-en>Automatic backup</span><span data-ta>தானாக backup</span></h3><p><span data-en>Your data is saved on the computer and copied to Google Drive. You never lose a day of bills.</span><span data-ta>Data computer-லும் Google Drive-லும் சேமிக்கப்படும். ஒரு நாள் bill-ம் தொலையாது.</span></p></div>
+  </div>
+</div></section>
+
+<section><div class="wrap">
+  <div class="split">
+    <div>
+      <p class="eyebrow dark"><span data-en>Combos</span><span data-ta>Combo</span></p>
+      <h2><span data-en>A bookmark is printing plus cutting. One tap.</span><span data-ta>Bookmark என்பது print + cutting. ஒரே tap.</span></h2>
+      <ul>
+        <li><span data-en>Save the parts of a job once: pages, cover, cutting, binding.</span><span data-ta>ஒரு வேலையின் பாகங்களை ஒரு தடவை சேமியுங்கள்: பக்கங்கள், cover, cutting, binding.</span></li>
+        <li><span data-en>On the bill, each part is its own line under the job name.</span><span data-ta>Bill-ல் ஒவ்வொரு பாகமும் வேலையின் பெயரின் கீழ்த் தனி வரியாக வரும்.</span></li>
+        <li><span data-en>Change the quantity or price of any part, for example 50 pages.</span><span data-ta>எந்தப் பாகத்தின் எண்ணிக்கை, விலையையும் மாற்றலாம், எ.கா. 50 பக்கம்.</span></li>
+      </ul>
+    </div>
+    <img src="img/return.jpg" alt="A bill with the Bookmark job grouped and an option to return items" width="1366" height="768" loading="lazy">
+  </div>
+</div></section>
+
+<section class="alt"><div class="wrap">
+  <div class="split flip">
+    <img src="img/stickers.jpg" alt="Printing barcode stickers for items that have no barcode" width="1366" height="768" loading="lazy">
+    <div>
+      <p class="eyebrow dark"><span data-en>Shop items</span><span data-ta>Shop items</span></p>
+      <h2><span data-en>Scan, bill, done</span><span data-ta>Scan, bill, முடிந்தது</span></h2>
+      <ul>
+        <li><span data-en>Scan the same item again to add one more. Type 12* before scanning for twelve.</span><span data-ta>அதே பொருளை மீண்டும் scan பண்ணினால் ஒன்று கூடும். 12 வேண்டுமானால் 12* என்று type பண்ணி scan பண்ணுங்கள்.</span></li>
+        <li><span data-en>Unknown barcode? Add the item in a few seconds.</span><span data-ta>தெரியாத barcode-ஆ? சில நொடியில் பொருளைச் சேர்க்கலாம்.</span></li>
+        <li><span data-en>Import your whole item list from Excel.</span><span data-ta>உங்கள் முழுப் பொருள் பட்டியலை Excel-லிருந்து சேர்க்கலாம்.</span></li>
+        <li><span data-en>Receive goods from suppliers by scanning, and update cost and price.</span><span data-ta>Supplier-இடமிருந்து வரும் சரக்கை scan பண்ணிச் சேர்த்து, cost, விலையைப் புதுப்பிக்கலாம்.</span></li>
+      </ul>
+    </div>
+  </div>
+</div></section>
+
+<section id="start"><div class="wrap">
+  <p class="eyebrow dark"><span data-en>How to start</span><span data-ta>தொடங்குவது</span></p>
+  <h2><span data-en>Ready in an afternoon</span><span data-ta>ஒரு மதியத்தில் தயார்</span></h2>
+  <p class="sub"><span data-en>No complicated set-up.</span><span data-ta>சிக்கலான அமைப்பு எதுவும் இல்லை.</span></p>
+  <div class="steps">
+    <div class="card"><h3><span data-en>Tell us about your shop</span><span data-ta>உங்கள் கடையைப் பற்றிச் சொல்லுங்கள்</span></h3><p><span data-en>Message us on WhatsApp. We ask what you print and sell.</span><span data-ta>WhatsApp-ல் செய்தி அனுப்புங்கள். நீங்கள் என்ன print செய்கிறீர்கள், என்ன விற்கிறீர்கள் என்று கேட்போம்.</span></p></div>
+    <div class="card"><h3><span data-en>We install and set prices</span><span data-ta>Install செய்து விலைகளை அமைப்போம்</span></h3><p><span data-en>Your prices and items go in, and you get your logins.</span><span data-ta>உங்கள் விலைகள், பொருள்கள் சேர்க்கப்பட்டு, login விவரம் கிடைக்கும்.</span></p></div>
+    <div class="card"><h3><span data-en>Start billing</span><span data-ta>Bill போடத் தொடங்குங்கள்</span></h3><p><span data-en>Plug in the scanner and printer. Help is one tap away inside the app.</span><span data-ta>Scanner, printer-ஐக் குத்துங்கள். உதவி app-க்குள்ளேயே ஒரு tap தூரத்தில்.</span></p></div>
+  </div>
+</div></section>
+
+<section class="alt" id="plans"><div class="wrap">
+  <p class="eyebrow dark"><span data-en>Plans</span><span data-ta>தொகுப்புகள்</span></p>
+  <h2><span data-en>Choose how you want to run it</span><span data-ta>எப்படி இயக்க வேண்டும் என்று தேர்ந்தெடுங்கள்</span></h2>
+  <p class="sub"><span data-en>Same features in both. Ask us for today's price.</span><span data-ta>இரண்டிலும் ஒரே வசதிகள். இன்றைய விலையைக் கேளுங்கள்.</span></p>
+  <div class="plans">
+    <div class="plan">
+      <h3><span data-en>On your computer</span><span data-ta>உங்கள் computer-ல்</span></h3>
+      <p class="tag"><span data-en>Works without internet</span><span data-ta>Internet இல்லாமலும் இயங்கும்</span></p>
+      <p class="price"><span data-en>One-time price</span><span data-ta>ஒரு தடவை கட்டணம்</span></p>
+      <ul>
+        <li><span data-en>Installed on your shop computer</span><span data-ta>உங்கள் கடை computer-ல் install</span></li>
+        <li><span data-en>Data stays in your shop</span><span data-ta>Data உங்கள் கடையிலேயே</span></li>
+        <li><span data-en>Automatic Google Drive backup</span><span data-ta>தானாக Google Drive backup</span></li>
+        <li><span data-en>Updates and support from us</span><span data-ta>Update, support எங்களிடமிருந்து</span></li>
+      </ul>
+      <a class="btn" href="https://wa.me/94763530225?text=Hello%2C%20I%20want%20the%20price%20of%20the%20computer%20POS" target="_blank" rel="noopener"><span data-en>Ask for the price</span><span data-ta>விலையைக் கேளுங்கள்</span></a>
+    </div>
+    <div class="plan best">
+      <span class="badge"><span data-en>Online</span><span data-ta>Online</span></span>
+      <h3><span data-en>Online, any computer</span><span data-ta>Online, எந்த computer-லும்</span></h3>
+      <p class="tag"><span data-en>Log in from your shop or from home</span><span data-ta>கடையிலிருந்தோ வீட்டிலிருந்தோ login</span></p>
+      <p class="price"><span data-en>Monthly fee</span><span data-ta>மாதக் கட்டணம்</span></p>
+      <ul>
+        <li><span data-en>Nothing to install: open the address and log in</span><span data-ta>Install தேவையில்லை: address-ஐத் திறந்து login</span></li>
+        <li><span data-en>Your shop's own data, kept apart from others</span><span data-ta>உங்கள் கடையின் data தனியாக</span></li>
+        <li><span data-en>Daily backup by us</span><span data-ta>தினசரி backup எங்களால்</span></li>
+        <li><span data-en>Updates arrive by themselves</span><span data-ta>Update தானாக வரும்</span></li>
+      </ul>
+      <a class="btn primary" href="https://wa.me/94763530225?text=Hello%2C%20I%20want%20the%20price%20of%20the%20online%20POS" target="_blank" rel="noopener"><span data-en>Ask for the price</span><span data-ta>விலையைக் கேளுங்கள்</span></a>
+    </div>
+  </div>
+  <p class="note"><span data-en>The online plan needs internet in the shop. If it goes down, billing waits until it is back. For a shop with poor internet we recommend the computer plan.</span><span data-ta>Online தொகுப்புக்குக் கடையில் internet வேண்டும். Internet போனால் மீண்டும் வரும் வரை bill போட முடியாது. Internet சரியில்லாத கடைக்கு computer தொகுப்பைப் பரிந்துரைக்கிறோம்.</span></p>
+</div></section>
+
+<section class="final"><div class="wrap">
+  <h2><span data-en>See it on your own prices</span><span data-ta>உங்கள் விலைகளில் பாருங்கள்</span></h2>
+  <p class="lead"><span data-en>Send us a message. We show you the system and answer your questions.</span><span data-ta>செய்தி அனுப்புங்கள். System-ஐக் காட்டி, உங்கள் கேள்விகளுக்குப் பதில் சொல்வோம்.</span></p>
+  <div class="cta"><a class="btn wa" href="https://wa.me/94763530225?text=Hello%2C%20I%20want%20to%20see%20the%20POS%20demo" target="_blank" rel="noopener"><span data-en>Message us on WhatsApp</span><span data-ta>WhatsApp-ல் செய்தி அனுப்புங்கள்</span></a></div>
+</div></section>
+
+<footer><div class="wrap">
+  <span>PrintShop POS</span>
+  <span><span data-en>WhatsApp: +94 76 353 0225</span><span data-ta>WhatsApp: +94 76 353 0225</span></span>
+</div></footer>
+
+<a class="float" href="https://wa.me/94763530225?text=Hello" target="_blank" rel="noopener" aria-label="WhatsApp">💬 <span data-en>WhatsApp</span><span data-ta>WhatsApp</span></a>
+
+<script>
+const set = (lang) => {
+  document.documentElement.lang = lang;
+  localStorage.setItem('siteLang', lang);
+  document.querySelectorAll('[data-lang]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.lang === lang));
+};
+document.querySelectorAll('[data-lang]').forEach((b) => { b.onclick = () => set(b.dataset.lang); });
+set(localStorage.getItem('siteLang') === 'ta' ? 'ta' : 'en');
+</script>
+</body>
+</html>
